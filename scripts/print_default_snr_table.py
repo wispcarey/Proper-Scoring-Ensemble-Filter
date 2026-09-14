@@ -22,7 +22,7 @@ from psef.utils.legacy import (
 
 
 DATASETS = ["doubling1d", "lorenz63", "lorenz96"]
-OBS_FNS_FOR_CHAOTIC = ["identity", "square_root", "square", "arctan"]
+OBS_FNS_FOR_CHAOTIC = ["identity", "square", "arctan"]
 SIGMA_Y_FALLBACK = {
     "lorenz63": 1.0,
     "lorenz96": 1.0,
@@ -122,7 +122,6 @@ def compute_snr_stats(states: torch.Tensor, obs_inds: torch.Tensor, obs_fn: str,
         obs_fn=obs_fn,
         obs_fn_out_dim=None,
         obs_fn_seed=None,
-        obs_custom_fn_path=None,
     )
     h_values = obs_fun(states)  # [T, B, d_y]
     mean_h = torch.mean(h_values, dim=0, keepdim=True)
@@ -168,7 +167,6 @@ def main() -> None:
         "dataset",
         "sigma_y_default",
         "default",
-        "square_root",
         "square",
         "arctan",
     ]
@@ -184,7 +182,6 @@ def main() -> None:
             "dataset": dataset,
             "sigma_y_default": f"{sigma_y:.6f}",
             "default": "",
-            "square_root": "",
             "square": "",
             "arctan": "",
         }

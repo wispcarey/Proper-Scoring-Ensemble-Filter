@@ -1,11 +1,7 @@
-# Lorenz '96 Experiments
+# Lorenz '96 experiment
 
-Runnable command templates:
+Replot: `python scripts/reproduce_figures.py --dataset lorenz96` after extracting the results archive.
 
-```bash
-DATASET=lorenz96 MODEL=CorrTerms LOSS=nl2 scripts/train_example.sh
-DATASET=lorenz96 METHOD=LETKF scripts/benchmark_example.sh
-DATASET=lorenz96 METHOD=LETKF scripts/grid_search_example.sh
-```
+Evaluate: `python scripts/run_paper_evaluation.py --dataset lorenz96 --obs-fn identity --N 20` after extracting the L96 archive too. The default selects the fine-tuned checkpoint for that N; add `--variant base` for the untuned comparison. Twelve epoch-1000 base checkpoints and 84 fine-tuned checkpoints cover the three observations, four model/loss combinations, and seven ensemble sizes.
 
-Run these commands from the repository root. The training template defaults to `EPOCHS=100`.
+This is the 40-dimensional, dt=0.15, five-substep experiment with 64 test trajectories of 1500 steps. The notebook uses direct truth-based metrics and does not require BPF. Obsolete six-dimensional BPF files are excluded.

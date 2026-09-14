@@ -2,6 +2,8 @@ import copy
 import json
 import math
 import re
+import socket
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -11,6 +13,8 @@ import torch
 
 from config.cli import get_parameters
 from config.dataset_info import DATASET_INFO
+from psef.training.legacy import get_test_initialization_tag
+from psef.filters.benchmark_analysis import PF_WEIGHT_VERSION
 
 
 ANALYSIS_DEVICE = torch.device("cpu")
@@ -31,8 +35,6 @@ AVERAGE_KEYS = {
     "ess",
     "weight_entropy",
     "weight_abundance",
-    "skewness",
-    "kurtosis_excess",
     "post_means",
     "post_covs",
     "post_quantiles",
@@ -42,17 +44,18 @@ AVERAGE_KEYS = {
     "post_ess",
     "post_weight_entropy",
     "post_weight_abundance",
-    "post_skewness",
-    "post_kurtosis_excess",
     "prior_means",
     "prior_covs",
     "prior_quantiles",
     "prior_pca_quantiles",
     "prior_pca_range_q01_q99",
     "prior_pca_range_int",
-    "prior_skewness",
-    "prior_kurtosis_excess",
 }
+
+# Raw draws cannot be averaged element-by-element across independently seeded
+# PF runs.  Omitting them from the averaged cache avoids silently presenting
+# one seed's samples as an averaged reference (and avoids multi-GiB copies).
+EXCLUDED_FROM_AVG_CACHE_KEYS = {"post_subsamples"}
 
 
 @dataclass
@@ -86,7 +89,7 @@ def _accepted_obs_suffixes(dataset: str, effective_obs_fn: str) -> List[str]:
     dflt = _default_obs_fn(dataset)
     safe = _safe_obs_name(effective_obs_fn)
     if effective_obs_fn == dflt:
-        # Also check the naming form that appends the default observation suffix.
+        # Keep compatibility for potential legacy naming that appends default obs suffix.
         return ["", f"_{safe}"]
     return [f"_{safe}"]
 
@@ -108,9 +111,27 @@ def _parse_pf_file(path: Path) -> Optional[PFFileMeta]:
 
 def _torch_load(path: Path) -> Any:
     try:
-        return torch.load(path, map_location=ANALYSIS_DEVICE, weights_only=True)
-    except TypeError:
-        return torch.load(path, map_location=ANALYSIS_DEVICE)
+        payload = torch.load(
+            path,
+            map_location=ANALYSIS_DEVICE,
+            weights_only=True,
+            mmap=True,
+        )
+    except (TypeError, RuntimeError, ValueError):
+        try:
+            payload = torch.load(path, map_location=ANALYSIS_DEVICE, weights_only=True)
+        except TypeError:
+            payload = torch.load(path, map_location=ANALYSIS_DEVICE)
+
+    # The analysis/averaging code never consumes raw subsample draws.  Drop
+    # their mmap-backed references immediately so subsequent seed loads do not
+    # retain multiple multi-GiB fields at once.
+    if isinstance(payload, list):
+        for entry in payload:
+            if isinstance(entry, dict):
+                for key in EXCLUDED_FROM_AVG_CACHE_KEYS:
+                    entry.pop(key, None)
+    return payload
 
 
 def _to_cpu_value(v: Any) -> Any:
@@ -123,6 +144,30 @@ def _to_cpu_value(v: Any) -> Any:
     if isinstance(v, tuple):
         return tuple(_to_cpu_value(x) for x in v)
     return v
+
+
+def _validate_pf_weight_cache(payload: Any, path: Path, particle_count: int) -> None:
+    """Reject legacy or invalid diagnostics before replacing analysis outputs."""
+    if not isinstance(payload, list) or not payload:
+        raise ValueError(f"Invalid PF cache: {path}")
+    for entry in payload:
+        if not isinstance(entry, dict) or entry.get("pf_weight_version") != PF_WEIGHT_VERSION:
+            raise ValueError(
+                f"Outdated PF weights in {path}. Regenerate this cache with gen_pf_results.py "
+                f"(required pf_weight_version={PF_WEIGHT_VERSION}); rerunning analysis alone cannot fix it."
+            )
+        for key, lower, upper in (
+            ("post_ess", 1.0, float(particle_count)),
+            ("post_weight_entropy", 0.0, math.log(particle_count)),
+            ("post_weight_abundance", 1.0, float(particle_count)),
+        ):
+            value = entry.get(key)
+            tolerance = 1e-5 * max(1.0, upper)
+            if (not torch.is_tensor(value) or value.numel() == 0
+                    or not torch.isfinite(value).all()
+                    or (value < lower - tolerance).any()
+                    or (value > upper + tolerance).any()):
+                raise ValueError(f"Invalid {key} in {path}; expected finite values in [{lower}, {upper}].")
 
 
 def _tensor_to_float_list(x: Optional[torch.Tensor]) -> Optional[List[float]]:
@@ -281,6 +326,8 @@ def _build_avg_payload(seed_payloads: List[List[Dict[str, Any]]], seeds: List[in
         out: Dict[str, Any] = {}
 
         for key in keys_union:
+            if key in EXCLUDED_FROM_AVG_CACHE_KEYS:
+                continue
             source_value = None
             for entry in entries:
                 if key in entry:
@@ -350,6 +397,8 @@ def _build_avg_payload_stream(records: List[PFFileMeta]) -> Tuple[Optional[List[
         for bidx, entry in enumerate(payload):
             states = batch_states[bidx] if batch_states is not None else {}
             for key, value in entry.items():
+                if key in EXCLUDED_FROM_AVG_CACHE_KEYS:
+                    continue
                 st = states.get(key)
                 if st is None:
                     st = {
@@ -541,267 +590,6 @@ def _se_cov_avg(seed_payloads: List[List[Dict[str, Any]]]) -> Optional[float]:
     return float(torch.nanmean(se).item())
 
 
-def _get_quantile_probs(payload: List[Dict[str, Any]]) -> Optional[torch.Tensor]:
-    for entry in payload:
-        q = entry.get("quantile_probs")
-        if torch.is_tensor(q):
-            return q.to(torch.float32)
-    return None
-
-
-def _build_quantile_6d(payload: List[Dict[str, Any]]) -> Optional[torch.Tensor]:
-    state_key = _pick_key(payload[0], ["post_quantiles", "quantiles"])
-    pca_key = _pick_key(payload[0], ["post_pca_quantiles", "pca_quantiles"])
-
-    q_state = _concat_batches(payload, state_key) if state_key is not None else None
-    q_pca = _concat_batches(payload, pca_key) if pca_key is not None else None
-    if q_state is None and q_pca is None:
-        return None
-
-    if q_state is not None:
-        t_dim, b_dim, _, k_dim = q_state.shape
-        device = q_state.device
-    else:
-        t_dim, b_dim, _, k_dim = q_pca.shape
-        device = q_pca.device
-
-    out = torch.full((t_dim, b_dim, 6, k_dim), float("nan"), device=device, dtype=torch.float32)
-    if q_state is not None:
-        d = min(3, q_state.shape[2])
-        out[:, :, :d, :] = q_state[:, :, :d, :]
-    if q_pca is not None:
-        d = min(3, q_pca.shape[2])
-        out[:, :, 3:3 + d, :] = q_pca[:, :, :d, :]
-    return out
-
-
-def _compact_payload_for_analysis(payload: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
-    if len(payload) == 0:
-        return None
-
-    out: Dict[str, Any] = {}
-
-    mean_key = _pick_key(payload[0], ["post_means", "means"])
-    cov_key = _pick_key(payload[0], ["post_covs", "covs"])
-    if mean_key is not None:
-        mean_x = _concat_batches(payload, mean_key)
-        if mean_x is not None:
-            out["post_means"] = mean_x
-    if cov_key is not None:
-        cov_x = _concat_batches(payload, cov_key)
-        if cov_x is not None:
-            out["post_covs"] = cov_x
-
-    q6d = _build_quantile_6d(payload)
-    if q6d is not None:
-        out["quantiles_6d"] = q6d
-
-    q_probs = _get_quantile_probs(payload)
-    if q_probs is not None:
-        out["quantile_probs"] = q_probs
-
-    scalar_key_map = [
-        (["post_ess", "ess"], "post_ess"),
-        (["post_weight_entropy", "weight_entropy"], "post_weight_entropy"),
-        (["post_weight_abundance", "weight_abundance"], "post_weight_abundance"),
-        (["post_skewness", "skewness"], "post_skewness"),
-        (["post_kurtosis_excess", "kurtosis_excess"], "post_kurtosis_excess"),
-    ]
-    for candidates, out_key in scalar_key_map:
-        k = _pick_key(payload[0], candidates)
-        if k is None:
-            continue
-        x = _concat_batches(payload, k)
-        if x is not None:
-            out[out_key] = x
-
-    if len(out) == 0:
-        return None
-    return [out]
-
-
-def _infer_quantile_shape(payload: List[Dict[str, Any]]) -> Optional[Tuple[int, int, int]]:
-    if len(payload) == 0:
-        return None
-
-    def infer_one(key: Optional[str]) -> Optional[Tuple[int, int, int]]:
-        if key is None:
-            return None
-        t_dim: Optional[int] = None
-        b_total = 0
-        q_dim: Optional[int] = None
-        for entry in payload:
-            if key not in entry or not torch.is_tensor(entry[key]):
-                return None
-            x = entry[key]
-            if x.ndim != 4:
-                return None
-            if t_dim is None:
-                t_dim = int(x.shape[0])
-                q_dim = int(x.shape[3])
-            elif int(x.shape[0]) != t_dim or int(x.shape[3]) != q_dim:
-                return None
-            b_total += int(x.shape[1])
-        if t_dim is None or q_dim is None:
-            return None
-        return t_dim, b_total, q_dim
-
-    compact_key = _pick_key(payload[0], ["quantiles_6d"])
-    if compact_key is not None:
-        return infer_one(compact_key)
-
-    state_key = _pick_key(payload[0], ["post_quantiles", "quantiles"])
-    pca_key = _pick_key(payload[0], ["post_pca_quantiles", "pca_quantiles"])
-    state_shape = infer_one(state_key)
-    pca_shape = infer_one(pca_key)
-    if state_shape is None and pca_shape is None:
-        return None
-    if state_shape is None:
-        return pca_shape
-    if pca_shape is None:
-        return state_shape
-    if state_shape != pca_shape:
-        return None
-    return state_shape
-
-
-def _build_quantile_6d_slice(payload: List[Dict[str, Any]], t_start: int, t_end: int) -> Optional[torch.Tensor]:
-    if len(payload) == 0:
-        return None
-
-    compact_key = _pick_key(payload[0], ["quantiles_6d"])
-    if compact_key is not None:
-        return _concat_batches_slice(payload, compact_key, t_start, t_end)
-
-    state_key = _pick_key(payload[0], ["post_quantiles", "quantiles"])
-    pca_key = _pick_key(payload[0], ["post_pca_quantiles", "pca_quantiles"])
-    q_state = _concat_batches_slice(payload, state_key, t_start, t_end) if state_key is not None else None
-    q_pca = _concat_batches_slice(payload, pca_key, t_start, t_end) if pca_key is not None else None
-    if q_state is None and q_pca is None:
-        return None
-
-    if q_state is not None:
-        t_dim, b_dim, _, k_dim = q_state.shape
-        device = q_state.device
-    else:
-        t_dim, b_dim, _, k_dim = q_pca.shape
-        device = q_pca.device
-
-    out = torch.full((t_dim, b_dim, 6, k_dim), float("nan"), device=device, dtype=torch.float32)
-    if q_state is not None:
-        d = min(3, q_state.shape[2])
-        out[:, :, :d, :] = q_state[:, :, :d, :]
-    if q_pca is not None:
-        d = min(3, q_pca.shape[2])
-        out[:, :, 3:3 + d, :] = q_pca[:, :, :d, :]
-    return out
-
-
-def _se_quantile_metrics(
-    records: List[PFFileMeta],
-    chunk_steps: int = 16,
-) -> Tuple[Optional[torch.Tensor], Optional[float], Optional[torch.Tensor]]:
-    if len(records) < 2:
-        return None, None, None
-
-    q_probs: Optional[torch.Tensor] = None
-    shape0: Optional[Tuple[int, int, int]] = None
-    for rec in records:
-        try:
-            payload = _torch_load(rec.path)
-        except Exception as exc:
-            print(f"[WARN] failed to load {rec.path} for quantile SE setup: {exc}")
-            return None, None, None
-        if not isinstance(payload, list) or len(payload) == 0:
-            return None, None, None
-        q_probs = _get_quantile_probs(payload)
-        shape0 = _infer_quantile_shape(payload)
-        if q_probs is not None and shape0 is not None:
-            break
-
-    if q_probs is None or q_probs.ndim != 1 or shape0 is None:
-        return None, None, None
-
-    t_dim, b_dim, q_dim = shape0
-    if q_dim != int(q_probs.shape[0]):
-        return None, None, None
-
-    q_probs = q_probs.to(torch.float32)
-    step = max(1, int(chunk_steps))
-    sum_avg = 0.0
-    count_avg = 0
-    sum_l2 = torch.zeros(6, dtype=torch.float64)
-    count_l2 = torch.zeros(6, dtype=torch.float64)
-    sum_dim_avg = torch.zeros(6, dtype=torch.float64)
-    count_dim_avg = torch.zeros(6, dtype=torch.float64)
-
-    for t_start in range(0, t_dim, step):
-        t_end = min(t_dim, t_start + step)
-        q_state = _new_running_tensor_stats()
-        chunk_b_dim: Optional[int] = None
-        chunk_q_dim: Optional[int] = None
-
-        for rec in records:
-            try:
-                payload = _torch_load(rec.path)
-            except Exception as exc:
-                print(f"[WARN] failed to load {rec.path} for quantile SE chunk: {exc}")
-                return None, None, None
-            if not isinstance(payload, list) or len(payload) == 0:
-                return None, None, None
-
-            q_chunk = _build_quantile_6d_slice(payload, t_start, t_end)
-            if q_chunk is None:
-                return None, None, None
-            if chunk_b_dim is None:
-                chunk_b_dim = int(q_chunk.shape[1])
-                chunk_q_dim = int(q_chunk.shape[-1])
-            if int(q_chunk.shape[1]) != chunk_b_dim or int(q_chunk.shape[-1]) != chunk_q_dim:
-                return None, None, None
-            if chunk_b_dim != b_dim or chunk_q_dim != q_dim:
-                return None, None, None
-            if not _update_running_tensor_stats(q_state, q_chunk):
-                return None, None, None
-
-        se_q = _finalize_running_tensor_se(q_state)
-        if se_q is None:
-            return None, None, None
-
-        finite_q = torch.isfinite(se_q)
-        if bool(torch.any(finite_q).item()):
-            sum_avg += float(torch.where(finite_q, se_q, torch.zeros_like(se_q)).sum().item())
-            count_avg += int(finite_q.sum().item())
-            sum_dim_avg += torch.where(finite_q, se_q, torch.zeros_like(se_q)).sum(dim=(0, 1, 3)).to(torch.float64).cpu()
-            count_dim_avg += finite_q.sum(dim=(0, 1, 3)).to(torch.float64).cpu()
-
-        l2_tb_dim = torch.sqrt(torch.trapz(se_q ** 2, x=q_probs.to(se_q.device), dim=-1))
-        finite_l2 = torch.isfinite(l2_tb_dim)
-        if bool(torch.any(finite_l2).item()):
-            sum_l2 += torch.where(finite_l2, l2_tb_dim, torch.zeros_like(l2_tb_dim)).sum(dim=(0, 1)).to(torch.float64).cpu()
-            count_l2 += finite_l2.sum(dim=(0, 1)).to(torch.float64).cpu()
-
-    l2_out = torch.full((6,), float("nan"), dtype=torch.float32)
-    valid_l2 = count_l2 > 0
-    l2_ret: Optional[torch.Tensor]
-    if bool(torch.any(valid_l2).item()):
-        l2_out[valid_l2] = (sum_l2[valid_l2] / count_l2[valid_l2]).to(torch.float32)
-        l2_ret = l2_out
-    else:
-        l2_ret = None
-
-    dim_avg_out = torch.full((6,), float("nan"), dtype=torch.float32)
-    valid_dim = count_dim_avg > 0
-    dim_avg_ret: Optional[torch.Tensor]
-    if bool(torch.any(valid_dim).item()):
-        dim_avg_out[valid_dim] = (sum_dim_avg[valid_dim] / count_dim_avg[valid_dim]).to(torch.float32)
-        dim_avg_ret = dim_avg_out
-    else:
-        dim_avg_ret = None
-
-    avg_ret: Optional[float] = None if count_avg == 0 else float(sum_avg / count_avg)
-    return l2_ret, avg_ret, dim_avg_ret
-
-
 def _se_scalar_rmse(
     seed_payloads: List[List[Dict[str, Any]]],
     key_candidates: Sequence[str],
@@ -825,42 +613,6 @@ def _scalar_mean_over_tb(
     if x is None:
         return None
     return float(torch.nanmean(x).item())
-
-
-def _se_skew_rmse_by_dim(seed_payloads: List[List[Dict[str, Any]]]) -> Optional[torch.Tensor]:
-    seed_stack = _stack_seed_tensors(seed_payloads, ["post_skewness", "skewness"])
-    se = _se_from_seed_stack(seed_stack)
-    if se is None or se.ndim != 3:
-        return None
-    return torch.sqrt(torch.nanmean(se ** 2, dim=(0, 1)))
-
-
-def _skew_mean_by_dim(payload: List[Dict[str, Any]]) -> Optional[torch.Tensor]:
-    k = _pick_key(payload[0], ["post_skewness", "skewness"])
-    if k is None:
-        return None
-    x = _concat_batches(payload, k)
-    if x is None or x.ndim != 3:
-        return None
-    return torch.nanmean(x, dim=(0, 1))
-
-
-def _se_kurtosis_rmse_by_dim(seed_payloads: List[List[Dict[str, Any]]]) -> Optional[torch.Tensor]:
-    seed_stack = _stack_seed_tensors(seed_payloads, ["post_kurtosis_excess", "kurtosis_excess"])
-    se = _se_from_seed_stack(seed_stack)
-    if se is None or se.ndim != 3:
-        return None
-    return torch.sqrt(torch.nanmean(se ** 2, dim=(0, 1)))
-
-
-def _kurtosis_mean_by_dim(payload: List[Dict[str, Any]]) -> Optional[torch.Tensor]:
-    k = _pick_key(payload[0], ["post_kurtosis_excess", "kurtosis_excess"])
-    if k is None:
-        return None
-    x = _concat_batches(payload, k)
-    if x is None or x.ndim != 3:
-        return None
-    return torch.nanmean(x, dim=(0, 1))
 
 
 def _range(values: Sequence[float]) -> float:
@@ -1147,6 +899,9 @@ def main() -> None:
     adaptive_enabled = bool(getattr(args, "adaptive_sigma_y", False))
 
     pf_dir = Path("data") / dataset / f"pf_{safe_obs}"
+    init_tag = get_test_initialization_tag(args)
+    if init_tag:
+        pf_dir = pf_dir / init_tag
     if not pf_dir.exists():
         raise FileNotFoundError(f"PF directory not found: {pf_dir}")
 
@@ -1171,6 +926,12 @@ def main() -> None:
 
     analysis_rows: Dict[int, Dict[str, Any]] = {}
     sigma_conflicts: Dict[int, List[str]] = {}
+
+    # Validate every selected cache before any averaged file/figure is overwritten.
+    for records in grouped.values():
+        matched = [r for r in records if _sigma_matches(r.sigma, target_sigma)]
+        for rec in matched or records:
+            _validate_pf_weight_cache(_torch_load(rec.path), rec.path, rec.pf_M)
 
     for m in PF_M_LIST:
         records = grouped[m]
@@ -1235,7 +996,6 @@ def main() -> None:
         # Second pass: stream per-seed metrics without stacking all seeds in memory.
         mean_state = _new_running_tensor_stats()
         cov_state = _new_running_tensor_stats()
-        kurt_mean_state = _new_running_tensor_stats()
         ess_mean_state = _new_running_scalar_mean()
         ess_minmax_state = _new_running_scalar_minmax()
         entropy_mean_state = _new_running_scalar_mean()
@@ -1262,18 +1022,11 @@ def main() -> None:
 
             mean_key = _pick_key(payload[0], ["post_means", "means"])
             cov_key = _pick_key(payload[0], ["post_covs", "covs"])
-            kurt_key = _pick_key(payload[0], ["post_kurtosis_excess", "kurtosis_excess"])
 
             mean_x = _concat_batches(payload, mean_key) if mean_key is not None else None
             cov_x = _concat_batches(payload, cov_key) if cov_key is not None else None
             _update_running_tensor_stats(mean_state, mean_x)
             _update_running_tensor_stats(cov_state, cov_x)
-
-            kurt_x = _concat_batches(payload, kurt_key) if kurt_key is not None else None
-            if kurt_x is None or kurt_x.ndim != 3:
-                _update_running_tensor_stats(kurt_mean_state, None)
-            else:
-                _update_running_tensor_stats(kurt_mean_state, torch.nanmean(kurt_x, dim=(0, 1)))
 
             ess_mean_value = _scalar_mean_over_tb(payload, ["post_ess", "ess"])
             entropy_mean_value = _scalar_mean_over_tb(payload, ["post_weight_entropy", "weight_entropy"])
@@ -1319,12 +1072,7 @@ def main() -> None:
             # Elementwise seed SE, averaged over timestep, trajectory, and covariance entries.
             se_cov_avg = float(torch.nanmean(se_cov_tensor).item())
 
-        quantile_se, se_quantile_avg, quantile_se_avg_dim = _se_quantile_metrics(metric_records)
-        se_quantile_l2 = None if quantile_se is None else float(torch.nanmean(quantile_se).item())
 
-        kurt_mean_dims = _finalize_running_tensor_mean(kurt_mean_state)
-        if kurt_mean_dims is not None and kurt_mean_dims.ndim != 1:
-            kurt_mean_dims = None
         ess_mean_min, ess_mean_max = _finalize_running_scalar_minmax(ess_minmax_state)
         entropy_mean_min, entropy_mean_max = _finalize_running_scalar_minmax(entropy_minmax_state)
         abundance_mean_min, abundance_mean_max = _finalize_running_scalar_minmax(abundance_minmax_state)
@@ -1341,8 +1089,6 @@ def main() -> None:
             "se_cov_fnorm": float("nan") if se_cov_fnorm is None else float(se_cov_fnorm),
             "se_cov_avg": float("nan") if se_cov_avg is None else float(se_cov_avg),
             "se_cov_elementwise_avg": float("nan") if se_cov_avg is None else float(se_cov_avg),
-            "se_quantile_l2": float("nan") if se_quantile_l2 is None else float(se_quantile_l2),
-            "se_quantile_avg": float("nan") if se_quantile_avg is None else float(se_quantile_avg),
             "mean_ess_mean": _finalize_running_scalar_mean(ess_mean_state),
             "min_ess_mean": ess_mean_min,
             "max_ess_mean": ess_mean_max,
@@ -1352,9 +1098,6 @@ def main() -> None:
             "mean_weight_abundance_mean": _finalize_running_scalar_mean(abundance_mean_state),
             "min_weight_abundance_mean": abundance_mean_min,
             "max_weight_abundance_mean": abundance_mean_max,
-            "se_quantile_l2_dim": _tensor_to_float_list(quantile_se),
-            "se_quantile_avg_dim": _tensor_to_float_list(quantile_se_avg_dim),
-            "mean_kurtosis_mean_dim": _tensor_to_float_list(kurt_mean_dims),
         }
         analysis_rows[m] = row
 
@@ -1374,8 +1117,6 @@ def main() -> None:
     se_mean_avg = [_maybe_float(analysis_rows[m]["se_mean_elementwise_avg"]) for m in available_m]
     se_cov_fnorm = [_maybe_float(analysis_rows[m]["se_cov_fnorm"]) for m in available_m]
     se_cov_avg = [_maybe_float(analysis_rows[m]["se_cov_elementwise_avg"]) for m in available_m]
-    se_quantile_l2 = [_maybe_float(analysis_rows[m]["se_quantile_l2"]) for m in available_m]
-    se_quantile_avg = [_maybe_float(analysis_rows[m]["se_quantile_avg"]) for m in available_m]
 
     _plot_multi_line(
         x=available_m,
@@ -1410,50 +1151,6 @@ def main() -> None:
         ylabel="Standard Error",
         save_path=analysis_dir / f"se_cov_{base_tag}.png",
     )
-
-    _plot_multi_line(
-        x=available_m,
-        series={
-            "quantile L2[0,1] SE": [float("nan") if v is None else v for v in se_quantile_l2],
-            "quantile avg SE": [float("nan") if v is None else v for v in se_quantile_avg],
-        },
-        title="",
-        ylabel="Standard Error",
-        save_path=analysis_dir / f"se_quantile_{base_tag}.png",
-    )
-
-    state_quantile_dim_series: Dict[str, List[float]] = {}
-    pca_quantile_dim_series: Dict[str, List[float]] = {}
-    for q_dim, q_name in enumerate(["x1", "x2", "x3", "pca1", "pca2", "pca3"]):
-        y: List[float] = []
-        for m in available_m:
-            arr = analysis_rows[m].get("se_quantile_avg_dim")
-            if isinstance(arr, list) and q_dim < len(arr):
-                y.append(float(arr[q_dim]))
-            else:
-                y.append(float("nan"))
-        if q_dim < 3:
-            state_quantile_dim_series[f"{q_name} quantile SE"] = y
-        else:
-            pca_quantile_dim_series[f"{q_name} quantile SE"] = y
-
-    if len(state_quantile_dim_series) > 0:
-        _plot_multi_line(
-            x=available_m,
-            series=state_quantile_dim_series,
-            title="",
-            ylabel="Quantile SE",
-            save_path=analysis_dir / f"se_quantile_state_dim_{base_tag}.png",
-        )
-
-    if len(pca_quantile_dim_series) > 0:
-        _plot_multi_line(
-            x=available_m,
-            series=pca_quantile_dim_series,
-            title="",
-            ylabel="Quantile SE",
-            save_path=analysis_dir / f"se_quantile_pca_dim_{base_tag}.png",
-        )
 
     _plot_ess_entropy_abundance(
         x=available_m,
@@ -1527,29 +1224,10 @@ def main() -> None:
         save_path=analysis_dir / f"mean_ess_abundance_{base_tag}.png",
     )
 
-    kurt_dim_len = 0
-    for m in available_m:
-        arr = analysis_rows[m].get("mean_kurtosis_mean_dim")
-        if isinstance(arr, list):
-            kurt_dim_len = max(kurt_dim_len, min(3, len(arr)))
-    if kurt_dim_len > 0:
-        kurt_mean_series: Dict[str, List[float]] = {}
-        for d in range(kurt_dim_len):
-            y: List[float] = []
-            for m in available_m:
-                mean_arr = analysis_rows[m].get("mean_kurtosis_mean_dim")
-                y.append(float(mean_arr[d]) if isinstance(mean_arr, list) and d < len(mean_arr) else float("nan"))
-            kurt_mean_series[f"kurt dim {d + 1} mean"] = y
-
-        _plot_multi_line(
-            x=available_m,
-            series=kurt_mean_series,
-            title="",
-            ylabel="Kurtosis mean",
-            save_path=analysis_dir / f"mean_kurtosis_{base_tag}.png",
-        )
-
     summary = {
+        "pf_weight_version": PF_WEIGHT_VERSION,
+        "analysis_host": socket.gethostname(),
+        "analysis_time_utc": datetime.now(timezone.utc).isoformat(),
         "dataset": dataset,
         "obs_fn": effective_obs,
         "pf_dir": str(pf_dir),

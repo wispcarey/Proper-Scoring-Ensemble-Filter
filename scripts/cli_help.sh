@@ -25,7 +25,7 @@ case "$ENTRYPOINT" in
     cmd=("$PYTHON_BIN" gen_pf_results.py --help)
     ;;
   pf_process)
-    cmd=("$PYTHON_BIN" psef/plotting/pf_results.py --help)
+    cmd=("$PYTHON_BIN" -m psef.plotting.pf_results --help)
     ;;
   *)
     echo "Unknown ENTRYPOINT='$ENTRYPOINT'. Use train, evaluate, benchmark, grid_search, pf_generate, or pf_process." >&2

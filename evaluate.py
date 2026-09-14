@@ -12,7 +12,13 @@ from config.cli import get_parameters
 from psef.utils.legacy import setup_optimizer_and_scheduler, load_checkpoint
 from psef.utils.legacy import build_observation_operator, get_dataloader, redirect_output, should_redirect_output
 
-from psef.training.legacy import test_model, set_models, print_test_results
+from psef.training.legacy import (
+    get_test_initialization_config,
+    get_test_initialization_tag,
+    print_test_results,
+    set_models,
+    test_model,
+)
 
 
 if __name__ == "__main__":
@@ -31,6 +37,9 @@ if __name__ == "__main__":
         save_suffix = args.suffix[:-6]
     else:
         save_suffix = args.suffix
+    init_tag = get_test_initialization_tag(args)
+    if init_tag:
+        save_suffix += f"_{init_tag}"
     
     # redirect output
     with redirect_output(save_output=should_redirect_output(args), save_folder=folder_name, filename="test_output.txt"):
@@ -41,7 +50,14 @@ if __name__ == "__main__":
         H_info = build_observation_operator(args)
 
         # modify test_batch_size
-        if args.N in [60, 100] and args.device =='cpu':
+        # Only high-dimensional systems need this CPU memory safeguard.  Keeping
+        # the requested L63 batch size is required so every method sees the same
+        # trajectory-to-observation-noise mapping (and the same PF cache shape).
+        if (
+            args.N in [60, 100]
+            and args.device == 'cpu'
+            and args.dataset in {'lorenz96', 'ks'}
+        ):
             args.test_batch_size = args.test_batch_size // 2
         test_loader = get_dataloader(args, test_only=True)
         
@@ -71,6 +87,7 @@ if __name__ == "__main__":
             fig_name=f'{folder_name}/test_{args.N}_0{save_suffix}',
             save_pdf=False,
         )
+        test_results['evaluation_device'] = str(next(model.parameters()).device)
         print_test_results(test_results)
         t_inference = time.time() - t_start
         print(f"Inference finished with time {t_inference: .2f}s.")
@@ -90,23 +107,26 @@ if __name__ == "__main__":
                 'std_rmse': test_results.get('std_rmse', float('nan')),
                 'mean_rrmse': test_results.get('mean_rrmse', float('nan')),
                 'std_rrmse': test_results.get('std_rrmse', float('nan')), 
-                'mean_rmv': test_results.get('mean_rmv', float('nan')),
-                'std_rmv': test_results.get('std_rmv', float('nan')),
-                'mean_spread_error_ratio': test_results.get('mean_spread_error_ratio', float('nan')),
-                'std_spread_error_ratio': test_results.get('std_spread_error_ratio', float('nan')),
-                'mean_spread_error_ratio_minus_1': test_results.get('mean_spread_error_ratio_minus_1', float('nan')),
-                'std_spread_error_ratio_minus_1': test_results.get('std_spread_error_ratio_minus_1', float('nan')),
-                'mean_ser': test_results.get('mean_ser', float('nan')),
-                'std_ser': test_results.get('std_ser', float('nan')),
-                'mean_ser_minus_1': test_results.get('mean_ser_minus_1', float('nan')),
-                'std_ser_minus_1': test_results.get('std_ser_minus_1', float('nan')),
-                'rank_freq_range': test_results.get('rank_freq_range', float('nan')),
-                'rank_uniform_l1': test_results.get('rank_uniform_l1', float('nan')),
-                'rank_uniform_l2': test_results.get('rank_uniform_l2', float('nan')),
-                'rank_chi2': test_results.get('rank_chi2', float('nan')),
+                'rank_freq_var': test_results.get('rank_freq_var', float('nan')),
                 'rank_total_samples': test_results.get('rank_total_samples', 0),
+                'rank_num_state_dims': test_results.get('rank_num_state_dims', 0),
+                'rank_freq_var_by_dim': test_results.get('rank_freq_var_by_dim', []),
+                'rank_freq_var_by_traj': test_results.get('rank_freq_var_by_traj', []),
+                'rank_total_samples_by_traj': test_results.get('rank_total_samples_by_traj', []),
+                'rank_freq_var_times_samples_by_traj': test_results.get(
+                    'rank_freq_var_times_samples_by_traj', []
+                ),
+                'rank_valid_traj_count': test_results.get('rank_valid_traj_count', 0),
+                'mean_rank_freq_var_times_samples': test_results.get(
+                    'mean_rank_freq_var_times_samples', float('nan')
+                ),
+                'std_rank_freq_var_times_samples': test_results.get(
+                    'std_rank_freq_var_times_samples', float('nan')
+                ),
                 'mean_es1': test_results.get('mean_es1', float('nan')),
                 'std_es1': test_results.get('std_es1', float('nan')),
+                'mean_vs': test_results.get('mean_vs', float('nan')),
+                'std_vs': test_results.get('std_vs', float('nan')),
                 'mean_res1': test_results.get('mean_res1', float('nan')),
                 'std_res1': test_results.get('std_res1', float('nan')),
                 'mean_pf_crps': test_results.get('mean_pf_crps', float('nan')),
@@ -134,6 +154,21 @@ if __name__ == "__main__":
                 'pf_rcov_diff': test_results.get('mean_pf_rcov_diff', float('nan')),
                 'pf_rmse': test_results.get('mean_pf_rmse', float('nan')),
                 'pf_rrmse': test_results.get('mean_pf_rrmse', float('nan')),
+                'mean_pf_energy_distance': test_results.get('mean_pf_energy_distance', float('nan')),
+                'std_pf_energy_distance': test_results.get('std_pf_energy_distance', float('nan')),
+                'se_pf_energy_distance': test_results.get('se_pf_energy_distance', float('nan')),
+                'mean_pf_energy_distance_traj': test_results.get('mean_pf_energy_distance_traj', float('nan')),
+                'std_pf_energy_distance_traj': test_results.get('std_pf_energy_distance_traj', float('nan')),
+                'pf_energy_distance_valid_trajectories': test_results.get(
+                    'pf_energy_distance_valid_trajectories', 0
+                ),
+                'mean_pf_energy_distance_by_group': test_results.get('mean_pf_energy_distance_by_group', None),
+                'std_pf_energy_distance_by_group': test_results.get('std_pf_energy_distance_by_group', None),
+                'se_pf_energy_distance_by_group': test_results.get('se_pf_energy_distance_by_group', None),
+                'pf_energy_distance_valid_trajectories_by_group': test_results.get('pf_energy_distance_valid_trajectories_by_group', None),
+                'pf_energy_distance_subsample_groups': test_results.get('pf_energy_distance_subsample_groups', None),
+                'pf_energy_distance_num_groups': test_results.get('pf_energy_distance_num_groups', 0),
+                'pf_energy_distance_subsample_group': test_results.get('pf_energy_distance_subsample_group', None),
                 'loc_diff_dist': getattr(args, 'diff_dist', None),
                 'mean_assim_time_w':test_results.get('assim_step_time_mean_weighted', float('nan')),
                 'std_assim_time_w':test_results.get('assim_step_time_std_weighted', float('nan')),
@@ -142,13 +177,11 @@ if __name__ == "__main__":
             },
             'cp_load_path': getattr(args, 'cp_load_path', None),
             'sigma_y': getattr(args, 'sigma_y', None),
+            'test_initialization': get_test_initialization_config(args),
             'time': t_inference,
             'test_results': test_results,
         }
         
         # print(torch.mean((ens_tensor_enkf.mean(dim=2) - ens_tensor_nn.mean(dim=2))**2, dim=(1,2))[:100])
         
-        if args.zero_infl:
-            torch.save(tensor_dict, os.path.join(folder_name, f"output_records_zero_infl_{args.N}{save_suffix}.pt"))
-        else:
-            torch.save(tensor_dict, os.path.join(folder_name, f"output_records_{args.N}{save_suffix}.pt"))
+        torch.save(tensor_dict, os.path.join(folder_name, f"output_records_{args.N}{save_suffix}.pt"))

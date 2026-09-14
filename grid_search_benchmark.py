@@ -1,10 +1,12 @@
 import copy
+import fcntl
 import hashlib
 import json
 import math
 import multiprocessing as mp
 import os
 import random
+import tempfile
 import time
 from argparse import Namespace
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -20,17 +22,12 @@ import torch
 
 from config.benchmark_gridsearch_info import get_benchmark_gridsearch_config
 from config.cli import get_parameters
-from psef.training.legacy import (
-    print_test_results,
-    print_test_results_v2,
-    set_models,
-    test_ClassicFilter,
-    test_model_v2,
-)
+from psef.training.legacy import get_test_initialization_tag, print_test_results, test_ClassicFilter
 from psef.utils.legacy import build_observation_operator, get_dataloader, redirect_output
 
 
 SAVE_ROOT = os.path.join("save", "torch_grid_search")
+GRID_FINGERPRINT_METHODS = frozenset({"StochasticMap"})
 CPU_WORKER_STATE = {}
 LEGACY_ALIAS_METRIC_KEYS = {
     "mean_rrmse",
@@ -55,23 +52,24 @@ LEGACY_ALIAS_METRIC_KEYS = {
     "std_pf_crps_pca_dim2",
     "mean_pf_crps_pca_dim3",
     "std_pf_crps_pca_dim3",
-    "mean_ser",
-    "std_ser",
-    "mean_ser_minus_1",
-    "std_ser_minus_1",
     "valid_percent",
 }
 NON_SCALAR_RESULT_KEYS = {
     "rank_hist_counts",
     "rank_hist_probs",
-    "rank_projection_sample_counts",
-    "rank_freq_var_by_projection",
+    "rank_freq_var_by_dim",
+    "rank_freq_var_by_traj",
+    "rank_total_samples_by_traj",
+    "rank_freq_var_times_samples_by_traj",
 }
 NON_CSV_NUMERIC_RESULT_KEYS = {
     "valid_traj_count",
     "total_traj_count",
     "rank_total_samples",
-    "rank_num_projections",
+    "rank_num_state_dims",
+    "rank_valid_traj_count",
+    "pf_energy_distance_valid_trajectories",
+    "pf_energy_distance_subsample_group",
 }
 PREFERRED_METRIC_ORDER = [
     "mean_rmse",
@@ -80,12 +78,6 @@ PREFERRED_METRIC_ORDER = [
     "std_rrmse_step",
     "mean_rrmse_traj",
     "std_rrmse_traj",
-    "mean_rmv",
-    "std_rmv",
-    "mean_spread_error_ratio",
-    "std_spread_error_ratio",
-    "mean_spread_error_ratio_minus_1",
-    "std_spread_error_ratio_minus_1",
     "mean_es1",
     "std_es1",
     "mean_res1_step",
@@ -94,6 +86,10 @@ PREFERRED_METRIC_ORDER = [
     "std_res1_traj",
     "mean_pf_sed",
     "std_pf_sed",
+    "mean_pf_energy_distance",
+    "std_pf_energy_distance",
+    "mean_pf_energy_distance_traj",
+    "std_pf_energy_distance_traj",
     "mean_pf_sed_state_avg",
     "std_pf_sed_state_avg",
     "mean_pf_sed_pca_avg",
@@ -122,6 +118,8 @@ PREFERRED_METRIC_ORDER = [
     "std_snr_var",
     "no_nan_percent",
     "rank_freq_var",
+    "mean_rank_freq_var_times_samples",
+    "std_rank_freq_var_times_samples",
     "assim_step_time_mean",
     "assim_step_time_std",
     "assim_step_time_mean_weighted",
@@ -130,6 +128,10 @@ PREFERRED_METRIC_ORDER = [
 CSV_SETTING_COLUMNS = [
     "dataset",
     "method",
+    "metric_geometry",
+    "stochastic_map_order",
+    "stochastic_map_regularization",
+    "stochastic_map_width_scale",
     "N",
     "sigma_y",
     "obs_fn",
@@ -141,6 +143,7 @@ CSV_SETTING_COLUMNS = [
     "adaptive_sigma_y",
     "no_localization",
     "localization_fn",
+    "search_grid_id",
     "pf_verification",
     "pf_verification_seed",
     "pf_N",
@@ -155,8 +158,16 @@ CSV_SETTING_COLUMNS = [
     "setting_id",
     "results_pt_path",
     "log_path",
+    "tuning_algorithm",
+    "tuning_study_name",
+    "tuning_result_path",
+    "tuning_trials_path",
+    "tuning_selection",
+    "tuning_searches_regularization",
+    "regularization_search_values",
     "best_infl",
     "best_loc_radius",
+    "best_regularization",
     "best_search_metric",
 ]
 
@@ -239,6 +250,12 @@ def _seed_everything(seed):
 
 
 def _get_search_metric_info(args):
+    if str(getattr(args, "dataset", "")).lower() == "linear":
+        raise ValueError(
+            "This grid-search runner supports the three nonlinear experiments. "
+            "Linear-Gaussian W2 tuning is not included; use the linear training, "
+            "evaluation, and linear_sampling_error entry points."
+        )
     if getattr(args, "pf_verification", False):
         return "mean_pf_sed", "PF-SED"
     return "mean_res1_traj", "RES1-traj"
@@ -272,8 +289,14 @@ def _get_mp_context():
     return mp.get_context("spawn")
 
 
-def _build_setting_signature(args, localization_fn, search_metric_label, effective_no_localization):
-    return {
+def _build_setting_signature(
+    args,
+    localization_fn,
+    search_metric_label,
+    effective_no_localization,
+    search_grid_id=None,
+):
+    signature = {
         "dataset": str(args.dataset),
         "method": str(args.v),
         "N": int(args.N),
@@ -302,6 +325,52 @@ def _build_setting_signature(args, localization_fn, search_metric_label, effecti
         "test_random_seed": _safe_int_or_none(getattr(args, "test_random_seed", None)),
         "seed_obs": _safe_int_or_none(getattr(args, "seed_obs", None)),
     }
+    if str(args.dataset).lower() == "doubling1d":
+        # Circular scoring replaced the historical seam-sensitive Euclidean
+        # metric.  Version it in the setting identity so old tuning rows cannot
+        # be silently reused under the new objective.
+        signature["metric_geometry"] = "unit-circle-embedding-v1"
+    if str(args.v) == "StochasticMap":
+        signature["stochastic_map_order"] = int(args.stochastic_map_order)
+        signature["stochastic_map_regularization"] = float(
+            args.stochastic_map_regularization
+        )
+        signature["stochastic_map_width_scale"] = float(
+            args.stochastic_map_width_scale
+        )
+    if search_grid_id is not None:
+        signature["search_grid_id"] = str(search_grid_id)
+    return signature
+
+
+def _make_search_grid_id(
+    infl_values,
+    loc_values,
+    localization_fn,
+    stochastic_map_order=None,
+    stochastic_map_regularization=None,
+    stochastic_map_width_scale=None,
+):
+    """Fingerprint the effective hyperparameter grid used by tuned variants."""
+
+    payload = {
+        "infl_values": [float(value) for value in infl_values],
+        "loc_values": [None if value is None else float(value) for value in loc_values],
+        "localization_fn": localization_fn,
+    }
+    # Distinguish the fitting configurations used by the stochastic-map filter.
+    if stochastic_map_order is not None:
+        payload["stochastic_map_order"] = int(stochastic_map_order)
+    if stochastic_map_regularization is not None:
+        payload["stochastic_map_regularization"] = float(
+            stochastic_map_regularization
+        )
+    if stochastic_map_width_scale is not None:
+        payload["stochastic_map_width_scale"] = float(
+            stochastic_map_width_scale
+        )
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(encoded.encode("utf-8")).hexdigest()[:12]
 
 
 def _make_setting_id(signature):
@@ -318,6 +387,27 @@ def _build_run_paths(signature, setting_id):
         f"_sigma{_format_numeric_token(signature['sigma_y'])}"
         f"_obs_fn_{_safe_filename_token(signature['obs_fn'])}"
     )
+    # Preserve historical output names, and distinguish SMF tuning settings.
+    if str(signature["method"]) == "StochasticMap":
+        map_order = signature.get("stochastic_map_order")
+        map_regularization = signature.get("stochastic_map_regularization")
+        map_width_scale = signature.get("stochastic_map_width_scale")
+        if map_order is None:
+            raise ValueError("StochasticMap result paths require stochastic_map_order.")
+        if map_regularization is None:
+            raise ValueError(
+                "StochasticMap result paths require stochastic_map_regularization."
+            )
+        if map_width_scale is None:
+            raise ValueError(
+                "StochasticMap result paths require stochastic_map_width_scale."
+            )
+        run_stem += (
+            f"_order{int(map_order)}"
+            f"_reg{_format_numeric_token(map_regularization)}"
+            f"_width{_format_numeric_token(map_width_scale)}"
+            f"_sid{setting_id}"
+        )
     return {
         "dataset_dir": dataset_dir,
         "log_filename": f"{run_stem}.log",
@@ -574,10 +664,54 @@ def _run_grid_search_sequential(test_loader, args, H_info, infl_values, loc_valu
     return combo_results, job_results
 
 
-def _select_best_combo(combo_results, search_metric_key):
+def _select_best_combo(
+    combo_results,
+    search_metric_key,
+    *,
+    expected_seed_runs=None,
+    min_valid_percent=None,
+):
     best_combo = None
     best_score = float("inf")
     for combo in combo_results:
+        rejection_reasons = []
+        seed_runs = combo.get("seed_runs", [])
+        if expected_seed_runs is not None and len(seed_runs) != int(expected_seed_runs):
+            rejection_reasons.append(
+                f"seed_count={len(seed_runs)}/{int(expected_seed_runs)}"
+            )
+        if expected_seed_runs is not None:
+            for seed_run in seed_runs:
+                seed_error = seed_run.get("error")
+                if seed_error is not None:
+                    rejection_reasons.append(
+                        f"seed={seed_run.get('grid_seed')} failed: {seed_error}"
+                    )
+                    continue
+                metrics = seed_run.get("metrics")
+                seed_value = None if metrics is None else _safe_float(
+                    metrics.get(search_metric_key)
+                )
+                if seed_value is None or not math.isfinite(seed_value):
+                    rejection_reasons.append(
+                        f"seed={seed_run.get('grid_seed')} has non-finite {search_metric_key}"
+                    )
+                    continue
+                if min_valid_percent is not None:
+                    valid_percent = _safe_float(metrics.get("no_nan_percent"))
+                    if (
+                        valid_percent is None
+                        or not math.isfinite(valid_percent)
+                        or valid_percent < float(min_valid_percent)
+                    ):
+                        rejection_reasons.append(
+                            f"seed={seed_run.get('grid_seed')} valid%={valid_percent}"
+                        )
+
+        combo["selection_eligible"] = not rejection_reasons
+        combo["selection_rejection_reasons"] = rejection_reasons
+        if rejection_reasons:
+            continue
         score = combo.get("aggregated_metrics", {}).get(search_metric_key, float("nan"))
         if score is None or not math.isfinite(score):
             continue
@@ -585,6 +719,13 @@ def _select_best_combo(combo_results, search_metric_key):
             best_combo = combo
             best_score = float(score)
     return best_combo, best_score
+
+
+def _get_grid_selection_requirements(args, num_grid_seeds):
+    method = str(args.v)
+    if method == "StochasticMap":
+        return int(num_grid_seeds), 100.0
+    return None, None
 
 
 def _build_metric_grids(combo_results, infl_values, loc_values):
@@ -630,6 +771,7 @@ def _build_csv_row(signature, setting_id, run_paths, best_combo, best_score, met
         "adaptive_sigma_y": signature["adaptive_sigma_y"],
         "no_localization": signature["no_localization"],
         "localization_fn": signature["localization_fn"],
+        "search_grid_id": signature.get("search_grid_id"),
         "pf_verification": signature["pf_verification"],
         "pf_verification_seed": signature["pf_verification_seed"],
         "pf_N": signature["pf_N"],
@@ -644,10 +786,23 @@ def _build_csv_row(signature, setting_id, run_paths, best_combo, best_score, met
         "setting_id": setting_id,
         "results_pt_path": run_paths["results_pt_path"],
         "log_path": run_paths["log_path"],
+        "tuning_algorithm": "cartesian_grid",
         "best_infl": None if best_combo is None else best_combo["infl"],
         "best_loc_radius": None if best_combo is None else best_combo["loc_radius"],
         "best_search_metric": best_score,
     }
+    if "metric_geometry" in signature:
+        row["metric_geometry"] = signature["metric_geometry"]
+    if "stochastic_map_order" in signature:
+        row["stochastic_map_order"] = signature["stochastic_map_order"]
+    if "stochastic_map_regularization" in signature:
+        row["stochastic_map_regularization"] = signature[
+            "stochastic_map_regularization"
+        ]
+    if "stochastic_map_width_scale" in signature:
+        row["stochastic_map_width_scale"] = signature[
+            "stochastic_map_width_scale"
+        ]
 
     if best_combo is None:
         for key in metric_keys:
@@ -660,40 +815,90 @@ def _build_csv_row(signature, setting_id, run_paths, best_combo, best_score, met
     return row
 
 
+def _atomic_write_dataframe(dataframe, csv_path):
+    """Write a CSV in the destination directory and atomically replace it."""
+
+    directory = os.path.dirname(csv_path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(csv_path)}.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        with os.fdopen(fd, "w", newline="") as handle:
+            dataframe.to_csv(handle, index=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary_path, 0o644)
+        os.replace(temporary_path, csv_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def _atomic_torch_save(value, destination_path):
+    """Atomically persist one Torch result file."""
+
+    directory = os.path.dirname(destination_path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(destination_path)}.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            torch.save(value, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary_path, 0o644)
+        os.replace(temporary_path, destination_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
 def _upsert_csv_row(csv_path, row):
     os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-    row_df = pd.DataFrame([row])
-    ordered_columns = [col for col in CSV_SETTING_COLUMNS if col in row_df.columns] + [
-        col for col in row_df.columns if col not in CSV_SETTING_COLUMNS
-    ]
-    row_df = row_df[ordered_columns]
-    if not os.path.exists(csv_path):
-        row_df.to_csv(csv_path, index=False)
-        print(f"[CSV] Created {csv_path}")
-        return
+    lock_path = f"{csv_path}.lock"
+    with open(lock_path, "a+") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            row_df = pd.DataFrame([row])
+            ordered_columns = [
+                col for col in CSV_SETTING_COLUMNS if col in row_df.columns
+            ] + [col for col in row_df.columns if col not in CSV_SETTING_COLUMNS]
+            row_df = row_df[ordered_columns]
+            if not os.path.exists(csv_path):
+                _atomic_write_dataframe(row_df, csv_path)
+                print(f"[CSV] Created {csv_path}")
+                return
 
-    existing_df = pd.read_csv(csv_path)
-    if "setting_id" not in existing_df.columns:
-        existing_df["setting_id"] = ""
+            existing_df = pd.read_csv(csv_path)
+            if "setting_id" not in existing_df.columns:
+                existing_df["setting_id"] = ""
 
-    for column in row_df.columns:
-        if column not in existing_df.columns:
-            existing_df[column] = np.nan
-    for column in existing_df.columns:
-        if column not in row_df.columns:
-            row_df[column] = np.nan
+            for column in row_df.columns:
+                if column not in existing_df.columns:
+                    existing_df[column] = np.nan
+            for column in existing_df.columns:
+                if column not in row_df.columns:
+                    row_df[column] = np.nan
 
-    existing_df = existing_df[row_df.columns]
-    mask = existing_df["setting_id"].astype(str) == str(row["setting_id"])
-    if mask.any():
-        existing_df.loc[mask, :] = row_df.iloc[0].values
-        output_df = existing_df
-        print(f"[CSV] Updated existing row in {csv_path}")
-    else:
-        output_df = pd.concat([existing_df, row_df], ignore_index=True)
-        print(f"[CSV] Appended new row to {csv_path}")
+            existing_df = existing_df[row_df.columns]
+            mask = existing_df["setting_id"].astype(str) == str(row["setting_id"])
+            if mask.any():
+                existing_df.loc[mask, :] = row_df.iloc[0].values
+                output_df = existing_df
+                print(f"[CSV] Updated existing row in {csv_path}")
+            else:
+                output_df = pd.concat([existing_df, row_df], ignore_index=True)
+                print(f"[CSV] Appended new row to {csv_path}")
 
-    output_df.to_csv(csv_path, index=False)
+            _atomic_write_dataframe(output_df, csv_path)
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def _csv_has_setting_id(csv_path, setting_id):
@@ -705,110 +910,15 @@ def _csv_has_setting_id(csv_path, setting_id):
     return bool((existing_df["setting_id"].astype(str) == str(setting_id)).any())
 
 
-def _run_linear_grid_search_loop(args, test_loader, model_list, infl_candidates, loc_candidates):
-    if args.v not in ["EnKF", "LETKF"]:
-        raise ValueError("Linear grid search is only implemented for EnKF and LETKF.")
-
-    best_w2 = float('inf')
-    best_results = None
-    best_params = (None, None)
-    grid_history = []
-
-    print(f"Starting Linear Grid Search for {args.v}...")
-    print(f"Inflation candidates: {infl_candidates}")
-    print(f"Localization candidates: {loc_candidates}\n")
-
-    for infl in infl_candidates:
-        for loc in loc_candidates:
-            print(f"Testing [infl={infl}, loc={loc}]...")
-            results = test_model_v2(
-                test_loader,
-                model_list,
-                args,
-                plot_figures=False,
-                fig_name=None,
-                save_pdf=False,
-                infl=infl,
-                loc_radius=loc,
-            )
-
-            current_w2 = results.get('mean_w2_diff', float('inf'))
-            grid_history.append(
-                {
-                    'params': {'infl': infl, 'loc': loc},
-                    'w2_diff': current_w2,
-                    'rmse': results.get('mean_rmse', float('nan')),
-                    'rrmse': results.get('mean_rrmse', float('nan')),
-                    'es1': results.get('mean_es1', float('nan')),
-                }
-            )
-            print(f"  -> W2: {current_w2:.4f}")
-
-            if current_w2 < best_w2:
-                best_w2 = current_w2
-                best_results = results
-                best_params = (infl, loc)
-
-    print(f"\nLinear grid search finished. Best W2: {best_w2:.4f} with infl={best_params[0]}, loc={best_params[1]}")
-    return best_results, best_params, grid_history
-
-
-def _run_linear_grid_search(args):
-    infl_list = [1.0, 1.01, 1.02, 1.03, 1.04, 1.05]
-    loc_list = [1, 2, 3, 5, 7, 9]
-
-    if args.v not in ["EnKF", "LETKF"]:
-        raise ValueError("Linear grid search is only implemented for EnKF/LETKF.")
-
-    folder_name = os.path.join("save", f"grid_search_{args.dataset}_{args.sigma_y}_{args.v}")
-    os.makedirs(folder_name, exist_ok=True)
-
-    with redirect_output(save_output=not args.normal_output, save_folder=folder_name, filename="grid_search_output.txt"):
-        if args.seed is not None and args.seed != "None":
-            torch.manual_seed(int(args.seed))
-
-        _, test_loader = get_dataloader(args)
-        print(f"Test on {args.test_traj_num} trajectories with length {args.test_steps}, ensemble size {args.N}.")
-
-        model_list = set_models(args)
-
-        t_start = time.time()
-        best_full_results, best_params, history = _run_linear_grid_search_loop(
-            args,
-            test_loader,
-            model_list,
-            infl_list,
-            loc_list,
+if __name__ == "__main__":
+    args = get_parameters()
+    if get_test_initialization_tag(args):
+        raise ValueError(
+            "Non-default test initialization is a robustness-evaluation setting and is "
+            "not part of the benchmark grid-search signature. Run grid search with "
+            "the dataset-default standard initialization, then evaluate shifts with "
+            "--benchmark_reuse_pf_tuning."
         )
-        t_inference = time.time() - t_start
-
-        print("\n=== Best Test Results ===")
-        print_test_results_v2(best_full_results)
-
-        tensor_dict = {
-            'best_params': {
-                'infl': best_params[0],
-                'loc_radius': best_params[1],
-            },
-            'best_metrics': {
-                'mean_rmse': best_full_results.get('mean_rmse', float('nan')),
-                'std_rmse': best_full_results.get('std_rmse', float('nan')),
-                'mean_rrmse': best_full_results.get('mean_rrmse', float('nan')),
-                'std_rrmse': best_full_results.get('std_rrmse', float('nan')),
-                'mean_w2_diff': best_full_results.get('mean_w2_diff', float('nan')),
-                'std_w2_diff': best_full_results.get('std_w2_diff', float('nan')),
-                'valid_percent': best_full_results.get('no_nan_percent', 0.0),
-            },
-            'grid_history': history,
-            'sigma_y': getattr(args, 'sigma_y', None),
-            'time': t_inference,
-            'test_results': best_full_results,
-        }
-
-        torch.save(tensor_dict, os.path.join(folder_name, f"best_output_{args.N}.pt"))
-
-
-def _run_benchmark_grid_search(args):
     eval_args = _adjust_eval_args(args)
     search_metric_key, search_metric_label = _get_search_metric_info(eval_args)
 
@@ -820,11 +930,34 @@ def _run_benchmark_grid_search(args):
     )
     infl_values = [float(val) for val in grid_cfg["infl_range"]]
     loc_values = [None if val is None else float(val) for val in grid_cfg["loc_radius_range"]]
+    search_grid_id = None
+    if str(eval_args.v) in GRID_FINGERPRINT_METHODS:
+        search_grid_id = _make_search_grid_id(
+            infl_values=infl_values,
+            loc_values=loc_values,
+            localization_fn=grid_cfg.get("localization_fn"),
+            stochastic_map_order=(
+                int(eval_args.stochastic_map_order)
+                if str(eval_args.v) == "StochasticMap"
+                else None
+            ),
+            stochastic_map_regularization=(
+                float(eval_args.stochastic_map_regularization)
+                if str(eval_args.v) == "StochasticMap"
+                else None
+            ),
+            stochastic_map_width_scale=(
+                float(eval_args.stochastic_map_width_scale)
+                if str(eval_args.v) == "StochasticMap"
+                else None
+            ),
+        )
     signature = _build_setting_signature(
         args=eval_args,
         localization_fn=grid_cfg.get("localization_fn"),
         search_metric_label=search_metric_label,
         effective_no_localization=(grid_cfg.get("localization_fn") is None),
+        search_grid_id=search_grid_id,
     )
     setting_id = _make_setting_id(signature)
     run_paths = _build_run_paths(signature, setting_id)
@@ -856,12 +989,29 @@ def _run_benchmark_grid_search(args):
         print("--- Starting Benchmark Grid Search ---")
         print(f"Dataset: {eval_args.dataset}")
         print(f"Method: {eval_args.v}")
+        if str(eval_args.v) == "StochasticMap":
+            print(f"Stochastic map order: {int(eval_args.stochastic_map_order)}")
+            print(
+                "Stochastic map regularization: "
+                f"{float(eval_args.stochastic_map_regularization)}"
+            )
+            print(
+                "Stochastic map RBF width scale: "
+                f"{float(eval_args.stochastic_map_width_scale)}"
+            )
         print(f"Ensemble size N: {eval_args.N}")
         print(f"Observation noise sigma_y: {eval_args.sigma_y}")
         print(f"Observation function: {getattr(eval_args, 'obs_fn', 'identity')}")
         print(f"Search metric: {search_metric_label} ({search_metric_key})")
         print(f"Inflation search range: {infl_values}")
         print(f"Localization search range: {loc_values}")
+        if search_grid_id is not None:
+            print(f"Search grid ID: {search_grid_id}")
+        if str(eval_args.v) == "StochasticMap":
+            print(
+                "StochasticMap selection policy: require every seed to have a "
+                "finite target metric and no_nan_percent=100."
+            )
         print(
             f"Search-range config N: requested={grid_cfg.get('requested_search_N')} "
             f"resolved={grid_cfg.get('resolved_search_N')}"
@@ -914,10 +1064,24 @@ def _run_benchmark_grid_search(args):
             )
 
         metric_keys = _collect_csv_metric_keys(combo_results)
-        best_combo, best_score = _select_best_combo(combo_results, search_metric_key)
+        is_stochastic_map_grid = str(eval_args.v) == "StochasticMap"
+        expected_seed_runs, min_valid_percent = _get_grid_selection_requirements(
+            eval_args, len(grid_seed_values)
+        )
+        best_combo, best_score = _select_best_combo(
+            combo_results,
+            search_metric_key,
+            expected_seed_runs=expected_seed_runs,
+            min_valid_percent=min_valid_percent,
+        )
         if best_combo is None:
             print("\n--- Grid Search Failed ---")
-            print("No finite search metric was found across the tested parameter combinations.")
+            print("No eligible finite search metric was found across the tested parameter combinations.")
+            if is_stochastic_map_grid:
+                print(
+                    "StochasticMap eligibility requires every seed to have a finite "
+                    "target metric and no_nan_percent=100."
+                )
         else:
             print("\n--- Grid Search Complete ---")
             print(f"Best search metric ({search_metric_label}): {best_score:.6f}")
@@ -943,7 +1107,7 @@ def _run_benchmark_grid_search(args):
             "total_grid_time_sec": total_grid_time,
             "args": vars(eval_args),
         }
-        torch.save(grid_search_output, run_paths["results_pt_path"])
+        _atomic_torch_save(grid_search_output, run_paths["results_pt_path"])
         print(f"\nSaved grid-search tensor results to: {run_paths['results_pt_path']}")
 
         csv_row = _build_csv_row(
@@ -958,7 +1122,9 @@ def _run_benchmark_grid_search(args):
         _upsert_csv_row(dataset_csv_path, csv_row)
         print(f"Updated dataset summary CSV: {dataset_csv_path}")
 
-        if best_combo is not None:
+        if best_combo is not None and not bool(
+            getattr(eval_args, "grid_search_skip_final_plot", False)
+        ):
             print("\nRunning final plotting pass with the best parameters...")
             try:
                 _seed_everything(grid_seed_values[0])
@@ -974,15 +1140,5 @@ def _run_benchmark_grid_search(args):
                 )
             except Exception as exc:
                 print(f"[Plotting Warning] Final plotting pass failed after results were saved: {exc}")
-
-
-def main():
-    args = get_parameters()
-    if args.dataset == "linear":
-        _run_linear_grid_search(args)
-    else:
-        _run_benchmark_grid_search(args)
-
-
-if __name__ == "__main__":
-    main()
+        elif best_combo is not None:
+            print("\nSkipped final plotting pass (--grid_search_skip_final_plot).")

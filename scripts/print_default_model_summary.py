@@ -3,7 +3,7 @@
 Print default model/training settings for selected datasets and NN methods.
 
 The script intentionally reuses config.cli.get_parameters() and
-train_test_utils.set_models() so the parameter counts match the training code.
+psef.training.legacy.set_models() so the parameter counts match the training code.
 """
 
 from __future__ import annotations

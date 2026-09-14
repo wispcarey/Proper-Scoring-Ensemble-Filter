@@ -4,7 +4,6 @@ import sys
 import datetime
 import pickle
 import math
-import importlib
 
 from contextlib import contextmanager
 from scipy.linalg import eigvals
@@ -19,7 +18,7 @@ from torch.optim.lr_scheduler import LambdaLR
 def redirect_output(save_output=True, save_folder=".", filename="output.txt"):
     """
     Context manager to optionally redirect all stdout and stderr output to a file.
-    
+
     Args:
         save_output (bool): If True (default), redirect output to the specified file.
                             If False, output will be printed to the console as normal.
@@ -30,18 +29,18 @@ def redirect_output(save_output=True, save_folder=".", filename="output.txt"):
         # This block contains the original logic to save output to a file.
         os.makedirs(save_folder, exist_ok=True)  # Ensure the directory exists
         output_file = os.path.join(save_folder, filename)
-        
+
         # Backup original stdout and stderr
         original_stdout = sys.stdout
         original_stderr = sys.stderr
-        
+
         file_exists = os.path.exists(output_file)
-        
+
         with open(output_file, "a") as f:  # Open in append mode
             if file_exists:
                 # Add a timestamp for new output sessions
                 f.write(f"\n--- [{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ---\n")
-            
+
             sys.stdout = f
             sys.stderr = f
             try:
@@ -119,7 +118,7 @@ class L63(nn.Module):
         rvals[:, 1] = x[:, 0] * (rho - x[:, 2]) - x[:, 1]
         rvals[:, 2] = x[:, 0] * x[:, 1] - beta * x[:, 2]
         return rvals
-    
+
 class L96(nn.Module):
     def __init__(self):
         super(L96, self).__init__()
@@ -129,7 +128,7 @@ class L96(nn.Module):
         x_m1 = torch.roll(x, -1, -1)
         x_p1 = torch.roll(x, 1, -1)
         return (x_p1 - x_m2) * x_m1 - x + F * torch.ones_like(x)
-    
+
 class DoublingMap1D(nn.Module):
     """Discrete map: x_{k+1} = (2 * x_k) mod 1."""
 
@@ -145,7 +144,7 @@ class DoublingMap1D(nn.Module):
 
 def gen_data(dataset, t, steps_test, steps_valid, args, v0=None, sigma_v=0,
              check_disk=True, steps_burn=1000, dt_iter=2, prefix="", test_only=False):
-    
+
     dt = t[1] - t[0]
     directory = f'data/{dataset}/'
     os.makedirs(directory, exist_ok=True)
@@ -197,7 +196,7 @@ def gen_data(dataset, t, steps_test, steps_valid, args, v0=None, sigma_v=0,
 
     prefix_path = f'{directory}/{prefix}true_v_withnoise_{dt:.3f}step.npy'
     test_file_path = f'{directory}/{prefix}test_{steps_valid}_{steps_test}_v_{dt:.3f}step.npy'
-    
+
     # --- Training Data Generation ---
     with torch.no_grad():
         if not test_only:
@@ -224,7 +223,7 @@ def gen_data(dataset, t, steps_test, steps_valid, args, v0=None, sigma_v=0,
 
     if test_only:
         return v_traj_test[steps_burn:steps_valid + steps_burn], v_traj_test[steps_burn + steps_valid:]
-    
+
     return v_traj, v_traj_test[steps_burn:steps_valid + steps_burn], v_traj_test[steps_burn + steps_valid:]
 
 
@@ -292,25 +291,12 @@ def mystery_operator(H_size, device, seed=None):
         return x @ proj
     return inner, proj
 
-def _load_custom_obs_fn(custom_fn_path):
-    """Load a user-defined observation post-function from 'module.submodule:function'."""
-    if custom_fn_path is None or ':' not in custom_fn_path:
-        raise ValueError("custom observation function must be 'module.submodule:function_name'.")
-    module_name, fn_name = custom_fn_path.split(':', 1)
-    module = importlib.import_module(module_name)
-    fn = getattr(module, fn_name, None)
-    if fn is None or not callable(fn):
-        raise ValueError(f"Cannot load callable '{fn_name}' from module '{module_name}'.")
-    return fn
-
-
 def _build_obs_post_fn(
     obs_fn,
     base_obs_dim,
     device,
     obs_fn_out_dim=None,
     obs_fn_seed=None,
-    obs_custom_fn_path=None,
 ):
     """Builds the post-processing function g(.) for y = g(Px)."""
     if obs_fn_seed is not None:
@@ -334,26 +320,6 @@ def _build_obs_post_fn(
             raise ValueError("obs_fn_out_dim must equal len(obs_inds) for square observation function.")
         out_dim = int(base_obs_dim)
         post_fn = lambda x: x ** 2
-    elif obs_fn == 'square_root':
-        if obs_fn_out_dim is not None and int(obs_fn_out_dim) != int(base_obs_dim):
-            raise ValueError("obs_fn_out_dim must equal len(obs_inds) for square_root observation function.")
-        out_dim = int(base_obs_dim)
-        post_fn = lambda x: torch.sign(x) * torch.sqrt(torch.abs(x))
-    elif obs_fn == 'cube':
-        if obs_fn_out_dim is not None and int(obs_fn_out_dim) != int(base_obs_dim):
-            raise ValueError("obs_fn_out_dim must equal len(obs_inds) for cube observation function.")
-        out_dim = int(base_obs_dim)
-        post_fn = lambda x: x ** 3
-    elif obs_fn == 'sin':
-        if obs_fn_out_dim is not None and int(obs_fn_out_dim) != int(base_obs_dim):
-            raise ValueError("obs_fn_out_dim must equal len(obs_inds) for sin observation function.")
-        out_dim = int(base_obs_dim)
-        post_fn = torch.sin
-    elif obs_fn == 'tanh':
-        if obs_fn_out_dim is not None and int(obs_fn_out_dim) != int(base_obs_dim):
-            raise ValueError("obs_fn_out_dim must equal len(obs_inds) for tanh observation function.")
-        out_dim = int(base_obs_dim)
-        post_fn = torch.tanh
     elif obs_fn == 'arctan':
         if obs_fn_out_dim is not None and int(obs_fn_out_dim) != int(base_obs_dim):
             raise ValueError("obs_fn_out_dim must equal len(obs_inds) for arctan observation function.")
@@ -365,16 +331,10 @@ def _build_obs_post_fn(
         out_dim = int(obs_fn_out_dim)
         post_matrix = torch.randn(base_obs_dim, out_dim, device=device)
         post_fn = lambda x: x @ post_matrix
-    elif obs_fn == 'custom':
-        if obs_fn_out_dim is None:
-            raise ValueError("obs_fn_out_dim must be provided for obs_fn='custom'.")
-        out_dim = int(obs_fn_out_dim)
-        custom_fn = _load_custom_obs_fn(obs_custom_fn_path)
-        post_fn = custom_fn
     else:
         raise ValueError(
             f"Unsupported obs_fn='{obs_fn}'. Use one of "
-            "['identity','cos2pi','square','square_root','cube','sin','tanh','arctan','linear','custom']."
+            "['identity','cos2pi','square','arctan','linear']."
         )
 
     return post_fn, post_matrix, out_dim
@@ -388,7 +348,6 @@ def partial_obs_operator(
     obs_fn='identity',
     obs_fn_out_dim=None,
     obs_fn_seed=None,
-    obs_custom_fn_path=None,
 ):
     if obs_inds is None:
         raise ValueError("obs_inds cannot be None for partial_obs_operator.")
@@ -404,7 +363,6 @@ def partial_obs_operator(
         device=device,
         obs_fn_out_dim=obs_fn_out_dim,
         obs_fn_seed=obs_fn_seed,
-        obs_custom_fn_path=obs_custom_fn_path,
     )
 
     def inner(x):
@@ -437,7 +395,6 @@ def build_observation_operator(args):
         obs_fn=getattr(args, 'obs_fn', 'identity'),
         obs_fn_out_dim=getattr(args, 'obs_fn_out_dim', None),
         obs_fn_seed=getattr(args, 'obs_fn_seed', None),
-        obs_custom_fn_path=getattr(args, 'obs_custom_fn_path', None),
     )
 
 
@@ -464,59 +421,38 @@ def get_test_noise_generator(args):
 
 def get_dataloader(args, x0=None, test_only=False):
     if args.dataset.startswith('linear'):
-        # A = torch.randn(args.ori_dim, args.ori_dim, dtype=torch.float32)
-        # eigs = torch.linalg.eigvals(A)
-        # max_abs_eig = torch.max(torch.abs(eigs))
-        # scaling_factor = 1.1 / max_abs_eig
-        # A = A * scaling_factor
-        
         if args.ori_dim == 2:
             dt_A = torch.tensor(0.5)
             A = torch.tensor([[torch.cos(dt_A), torch.sin(dt_A)], [-torch.sin(dt_A), torch.cos(dt_A)]])
         else:
-            # A = torch.zeros(args.ori_dim, args.ori_dim)
-            # for i in range(0, args.ori_dim, 2):
-            #     # Generate a random rotation angle, ensuring it's not a multiple of pi.
-            #     # theta (float): The rotation angle.
-            #     theta = torch.tensor(0.2 + 0.8 * (args.ori_dim - i) / args.ori_dim)
-
-            #     # Create a 2x2 rotation matrix (which is orthogonal)
-            #     # R (torch.Tensor): A 2x2 orthogonal rotation matrix.
-            #     c, s = torch.cos(theta), torch.sin(theta)
-            #     R = torch.tensor([[c, -s],
-            #                     [s,  c]])
-
-            #     # Place the 2x2 block on the diagonal of A
-            #     A[i:i+2, i:i+2] = R
-            
             J = torch.randn(args.ori_dim, args.ori_dim)
             A, _ = torch.linalg.qr(J)
-            
+
         eigenvalues = torch.linalg.eigvals(A)
         print("\nEigenvalues of A:")
         print(eigenvalues)
-        
+
         H = torch.zeros(args.obs_dim, args.ori_dim)
         for i in range(args.obs_dim):
             H[i, 2*i] = 1
-            
+
         train_data = LinearSystemDataset(
-            d=args.ori_dim, 
-            d_obs=args.obs_dim, 
-            num_samples=args.train_traj_num, 
+            d=args.ori_dim,
+            d_obs=args.obs_dim,
+            num_samples=args.train_traj_num,
             m=None, C=None, A=A, H=H,
-            sigma_v=args.sigma_v, 
+            sigma_v=args.sigma_v,
             data_name=f"training_{args.seed}",
             sigma_y=args.sigma_y,
             load_existing=False,
             seed=None
         )
         test_data = LinearSystemDataset(
-            d=args.ori_dim, 
-            d_obs=args.obs_dim, 
-            num_samples=args.test_traj_num, 
+            d=args.ori_dim,
+            d_obs=args.obs_dim,
+            num_samples=args.test_traj_num,
             m=None, C=None, A=A, H=H,
-            sigma_v=args.sigma_v, 
+            sigma_v=args.sigma_v,
             sigma_y=args.sigma_y,
             data_name=f"test_{args.seed}",
             load_existing=False,
@@ -675,11 +611,10 @@ def load_checkpoint(model, optimizer=None, scheduler=None, filename="checkpoint.
     Handles single models or lists of models, with support for DataParallel.
     """
     if not os.path.exists(filename):
-        print(f"Checkpoint file {filename} does not exist.")
-        return model, optimizer, scheduler
+        raise FileNotFoundError(f"Checkpoint file does not exist: {filename}")
 
     # Load the checkpoint
-    checkpoint = torch.load(filename, weights_only=True)
+    checkpoint = torch.load(filename, map_location="cpu", weights_only=True)
 
     # Check if model is a list and load the state dicts accordingly
     if isinstance(model, list):
@@ -729,7 +664,7 @@ def batch_covariance(x, y=None):
         mean_y = y.mean(dim=1, keepdim=True)
         y_centered = y - mean_y
         cov_matrix = torch.bmm(x_centered.transpose(1, 2), y_centered) / N
-    
+
     return cov_matrix
 
 def center(E, axis=1, rescale=False):
@@ -739,7 +674,7 @@ def center(E, axis=1, rescale=False):
     if rescale:
         N = E.shape[axis]
         X *= torch.sqrt(torch.tensor(N / (N - 1))).to(E.device)
-    
+
     # x = x.squeeze(axis=axis)
 
     return X, x
@@ -751,7 +686,7 @@ def mrdiv(b, A):
     """b/A."""
     if A.dim() == 3:
         return torch.linalg.solve(A.transpose(1,2), b.transpose(1,2)).transpose(1,2)
-    
+
     return torch.linalg.solve(A.T, b.T).T
 
 def svd0(A):
@@ -765,7 +700,7 @@ def pad0(x, N):
     return out
 
 def check_infl(infl):
-    do_infl = False  
+    do_infl = False
 
     if isinstance(infl, torch.Tensor):
         if infl.dim() == 3:
@@ -777,13 +712,13 @@ def check_infl(infl):
                 do_infl = False
         else:
             raise ValueError("Tensor dim is not supported, should be either 1 or 3.")
-    
+
     elif isinstance(infl, (int, float)):
         if infl != 1.0 and infl != "-N":
             do_infl = True
         else:
             do_infl = False
-    
+
     else:
         raise TypeError("infl must be a Tensor, int, or float.")
 
@@ -813,7 +748,7 @@ def post_process(E, infl):
 class LinearSystemDataset(Dataset):
     """
     PyTorch Dataset for generating random or fixed linear system parameters.
-    
+
     Each sample contains:
     - m: vector of length d
     - C: d x d symmetric matrix (Cholesky factor)
@@ -822,14 +757,14 @@ class LinearSystemDataset(Dataset):
     - sigma_v: positive scalar (observation noise)
     - sigma_y: positive scalar (process noise)
     """
-    
-    def __init__(self, d, d_obs, num_samples, 
+
+    def __init__(self, d, d_obs, num_samples,
                  m=None, C=None, A=None, H=None,
-                 sigma_v=None, sigma_y=None, 
+                 sigma_v=None, sigma_y=None,
                  data_name="default", load_existing=True, seed=None):
         """
         Initialize the dataset.
-        
+
         Args:
             d (int): Dimension of the state vector.
             d_obs (int): Dimension of the observation vector.
@@ -847,7 +782,7 @@ class LinearSystemDataset(Dataset):
         self.d = d
         self.d_obs = d_obs
         self.num_samples = num_samples
-        
+
         # Store fixed parameters if provided
         self.m_fixed = m
         self.C_fixed = C
@@ -855,20 +790,20 @@ class LinearSystemDataset(Dataset):
         self.H_fixed = H
         self.sigma_v_fixed = sigma_v
         self.sigma_y_fixed = sigma_y
-        
+
         self.data_name = data_name
         self.seed = seed
-        
+
         # Create data directory if it doesn't exist
         os.makedirs("data/linear", exist_ok=True)
-        
+
         # Set random seed if provided
         if seed is not None:
             torch.manual_seed(seed)
-        
+
         # File path for saving/loading data
         self.data_file = f"data/linear/{data_name}_d{d}_dobs{d_obs}_n{num_samples}.pkl"
-        
+
         # Try to load existing data if requested
         if load_existing and os.path.exists(self.data_file):
             print(f"Loading existing data from {self.data_file}")
@@ -877,19 +812,19 @@ class LinearSystemDataset(Dataset):
             print(f"Generating new data and saving to {self.data_file}")
             self._generate_data()
             self._save_data()
-            
+
     def _generate_stable_matrix_A(self):
         """Generates a random matrix A with eigenvalues |eig| < 1."""
         A = torch.randn(self.d, self.d, dtype=torch.float32)
         eigs = torch.linalg.eigvals(A)
         max_abs_eig = torch.max(torch.abs(eigs))
-        
+
         # Scale matrix if the largest eigenvalue is too large
         if max_abs_eig >= 1.0:
             # Scale to be slightly less than 1.0 for stability
             scaling_factor = torch.rand(1, dtype=torch.float32) * 0.98 / max_abs_eig
             A = A * scaling_factor
-        
+
         return A
 
     def _generate_symmetric_matrix_C(self):
@@ -901,23 +836,23 @@ class LinearSystemDataset(Dataset):
         C_full += 1 * torch.eye(self.d, dtype=torch.float32)
         # Return the Cholesky decomposition
         return torch.linalg.cholesky(C_full)
-    
+
     def _generate_data(self):
         """Generate all parameters for the dataset, using fixed values if provided."""
         self.data = []
-        
+
         for i in range(self.num_samples):
             # Use fixed tensors if provided, otherwise generate randomly
             m = self.m_fixed if self.m_fixed is not None else torch.randn(self.d, dtype=torch.float32)
             C = self.C_fixed if self.C_fixed is not None else self._generate_symmetric_matrix_C()
             A = self.A_fixed if self.A_fixed is not None else self._generate_stable_matrix_A()
             H = self.H_fixed if self.H_fixed is not None else torch.randn(self.d_obs, self.d, dtype=torch.float32)
-            
+
             if self.sigma_v_fixed is not None:
                 sigma_v = torch.tensor([self.sigma_v_fixed], dtype=torch.float32)
             else:
                 sigma_v = torch.rand(1, dtype=torch.float32) * 0.3 # Uniformly sample from [0, 0.3)
-                
+
             if self.sigma_y_fixed is not None:
                 sigma_y = torch.tensor([self.sigma_y_fixed], dtype=torch.float32)
             else:
@@ -944,36 +879,36 @@ class LinearSystemDataset(Dataset):
         with open(self.data_file, 'wb') as f:
             pickle.dump(save_dict, f)
         print(f"Data saved to {self.data_file}")
-    
+
     def _load_data(self):
         """Load data from a file and verify metadata."""
         try:
             with open(self.data_file, 'rb') as f:
                 loaded_dict = pickle.load(f)
-            
+
             self.data = loaded_dict['data']
             metadata = loaded_dict['metadata']
-            
+
             # Verify that loaded data dimensions match current parameters
-            if (metadata['d'] != self.d or 
-                metadata['d_obs'] != self.d_obs or 
+            if (metadata['d'] != self.d or
+                metadata['d_obs'] != self.d_obs or
                 metadata['num_samples'] != self.num_samples):
                 print("Warning: Loaded data dimensions do not match current parameters.")
                 print(f"  Loaded:  d={metadata['d']}, d_obs={metadata['d_obs']}, n={metadata['num_samples']}")
                 print(f"  Current: d={self.d}, d_obs={self.d_obs}, n={self.num_samples}")
-            
+
             print(f"Successfully loaded {len(self.data)} samples.")
-            
+
         except Exception as e:
             print(f"Error loading data: {e}")
             print("Generating new data instead...")
             self._generate_data()
             self._save_data()
-            
+
     def __len__(self):
         """Return the number of samples in the dataset."""
         return len(self.data)
-    
+
     def __getitem__(self, idx):
         """Get a single sample from the dataset by index."""
         if not 0 <= idx < len(self.data):
@@ -985,14 +920,14 @@ class LinearSystemDataset(Dataset):
         if not 0 <= idx < len(self.data):
             print(f"Index {idx} out of range.")
             return
-            
+
         sample = self.data[idx]
         A = sample['A']
         C = sample['C']
         C_full = C @ C.T # Reconstruct full covariance matrix from Cholesky factor
         eigs_A = torch.linalg.eigvals(A)
         max_abs_eig = torch.max(torch.abs(eigs_A))
-        
+
         print(f"--- Sample {idx} Information ---")
         print(f"  m shape: {sample['m'].shape}")
         print(f"  C (Cholesky) shape: {C.shape}")
@@ -1003,61 +938,3 @@ class LinearSystemDataset(Dataset):
         print(f"  sigma_v: {sample['sigma_v'].item():.4f}")
         print(f"  sigma_y: {sample['sigma_y'].item():.4f}")
         print("--------------------------")
-
-import ot
-def wasserstein_distance_pt(x, y, n_projections=100):
-    """
-    Calculates the W-2 distance between two point clouds using PyTorch.
-    - If d=1, it uses the efficient sorting-based method.
-      Cost is approx. O(M*log(M) + N*log(N)) for each item in the batch.
-    - If d>1, it uses the Sliced-Wasserstein distance.
-      Cost is approx. O(L * K*log(K)) for each item, where L is the number of
-      projections and K is the total number of points (M+N).
-
-    INPUT:
-    - x: A torch.Tensor of shape (M, d) or (B, M, d).
-    - y: A torch.Tensor of shape (N, d) or (B, N, d).
-    - n_projections: The number of random projections for the Sliced method.
-
-    OUTPUT:
-    - dist: A tensor containing the W-2 distance(s).
-            Shape is (B,) for batched input, or a scalar for unbatched input.
-    """
-    # --- 1. Input Validation and Preparation ---
-    if x.device != y.device:
-        raise ValueError("Input tensors must be on the same device")
-    
-    original_device = x.device
-    is_unbatched = x.dim() == 2
-    if is_unbatched:
-        x = x.unsqueeze(0)
-        y = y.unsqueeze(0)
-
-    B, M, d = x.shape
-    _B, N, _d = y.shape
-
-    if B != _B or d != _d:
-      raise ValueError(f"Shape mismatch: x is {x.shape}, y is {y.shape}")
-
-    # --- 2. Dimension-specific routing ---
-    if d == 1:
-        x_1d = x.squeeze(-1)
-        y_1d = y.squeeze(-1)
-        
-        # Move to CPU for ot.wasserstein_1d which may not support CUDA
-        dist_list_1d = [ot.wasserstein_1d(x_b.to("cpu"), y_b.to("cpu"), p=2) for x_b, y_b in zip(x_1d, y_1d)]
-        dist = torch.stack(dist_list_1d).to(original_device)
-
-    else: # d > 1, use Sliced-Wasserstein
-        # FIX: Loop through the batch, as ot.sliced_wasserstein_distance
-        # does not support batching in the (B, N, d) format.
-        dist_list_sliced = [
-            ot.sliced_wasserstein_distance(x_b, y_b, n_projections=n_projections, p=2)
-            for x_b, y_b in zip(x, y)
-        ]
-        dist = torch.stack(dist_list_sliced)
-
-    # --- 3. Final Output Formatting ---
-    if is_unbatched:
-        return dist.squeeze(0)
-    return dist

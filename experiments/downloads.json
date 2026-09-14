@@ -1,0 +1,39 @@
+{
+  "release": "paper-v1",
+  "publication_status": "available",
+  "provider": "google_drive",
+  "archives": [
+    {
+      "bundle": "doubling1d",
+      "filename": "psef-doubling1d-v1.tar.gz",
+      "size_bytes": 238475503,
+      "sha256": "a5dcddbbc76f5630651f819299c8c5319e107e6ae366048f106dcc3cd82e8053",
+      "url": "https://drive.google.com/drive/folders/1DMiN5-BrL_LW7tj4NkDcQLj9poWjrsK3?usp=sharing",
+      "url_type": "folder"
+    },
+    {
+      "bundle": "lorenz63",
+      "filename": "psef-lorenz63-v1.tar.gz",
+      "size_bytes": 5278067325,
+      "sha256": "65cce8f9763ef10d0988dd5aba5c5cabfad6c93966401817b83a9968234ef853",
+      "url": "https://drive.google.com/drive/folders/1DMiN5-BrL_LW7tj4NkDcQLj9poWjrsK3?usp=sharing",
+      "url_type": "folder"
+    },
+    {
+      "bundle": "lorenz96",
+      "filename": "psef-lorenz96-v1.tar.gz",
+      "size_bytes": 279240658,
+      "sha256": "ae69920f0944b6c3f76c84908c0b74f30ee31d698cc4cac53dd29dfe94bf89a4",
+      "url": "https://drive.google.com/drive/folders/1DMiN5-BrL_LW7tj4NkDcQLj9poWjrsK3?usp=sharing",
+      "url_type": "folder"
+    },
+    {
+      "bundle": "results",
+      "filename": "psef-results-v1.tar.gz",
+      "size_bytes": 421309524,
+      "sha256": "3c5a48765ade56d50dd3cfc6cff0340bfcb338ee25d36079b69b42d516d404ab",
+      "url": "https://drive.google.com/drive/folders/1DMiN5-BrL_LW7tj4NkDcQLj9poWjrsK3?usp=sharing",
+      "url_type": "folder"
+    }
+  ]
+}

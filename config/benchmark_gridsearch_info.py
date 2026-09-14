@@ -31,6 +31,9 @@ L96_IENKS_LOCAL_SEARCH_SPECS_BY_N = {
     100: {"infl_num": 8, "infl_step": 0.01, "loc_num": 6, "loc_step": 3.0, "loc_min": 0.001},
 }
 
+
+
+
 LOW_DIM_METHOD_GRIDSEARCH_INFO = {
     "EnKF": {
         "use_localization": False,
@@ -48,11 +51,6 @@ LOW_DIM_METHOD_GRIDSEARCH_INFO = {
         "search_specs_by_N": copy.deepcopy(LOW_DIM_SEARCH_SPECS_BY_N),
     },
     "iEnKS-Sqrt": {
-        "use_localization": False,
-        "localization_fn": None,
-        "search_specs_by_N": copy.deepcopy(LOW_DIM_SEARCH_SPECS_BY_N),
-    },
-    "iEnKS-Order1": {
         "use_localization": False,
         "localization_fn": None,
         "search_specs_by_N": copy.deepcopy(LOW_DIM_SEARCH_SPECS_BY_N),
@@ -80,11 +78,6 @@ L96_METHOD_GRIDSEARCH_INFO = {
         "localization_fn": "GC",
         "search_specs_by_N": copy.deepcopy(L96_IENKS_LOCAL_SEARCH_SPECS_BY_N),
     },
-    "iEnKS-Order1": {
-        "use_localization": True,
-        "localization_fn": "GC",
-        "search_specs_by_N": copy.deepcopy(L96_IENKS_LOCAL_SEARCH_SPECS_BY_N),
-    },
     "LETKF": {
         "use_localization": True,
         "localization_fn": "GC",
@@ -92,11 +85,34 @@ L96_METHOD_GRIDSEARCH_INFO = {
     },
 }
 
+
+
+STOCHASTIC_MAP_LOW_DIM_GRIDSEARCH_INFO = {
+    "use_localization": False,
+    "localization_fn": None,
+    "search_specs_by_N": copy.deepcopy(LOW_DIM_SEARCH_SPECS_BY_N),
+}
+
+STOCHASTIC_MAP_L96_GRIDSEARCH_INFO = {
+    "use_localization": True,
+    "localization_fn": "hard-cutoff",
+    "search_specs_by_N": copy.deepcopy(L96_LOCAL_SEARCH_SPECS_BY_N),
+}
+
+
 BENCHMARK_GRIDSEARCH_INFO = {
-    "lorenz63": copy.deepcopy(LOW_DIM_METHOD_GRIDSEARCH_INFO),
-    "linear": copy.deepcopy(LOW_DIM_METHOD_GRIDSEARCH_INFO),
-    "doubling1d": copy.deepcopy(LOW_DIM_METHOD_GRIDSEARCH_INFO),
-    "lorenz96": copy.deepcopy(L96_METHOD_GRIDSEARCH_INFO),
+    "lorenz63": {
+        **copy.deepcopy(LOW_DIM_METHOD_GRIDSEARCH_INFO),
+        "StochasticMap": copy.deepcopy(STOCHASTIC_MAP_LOW_DIM_GRIDSEARCH_INFO),
+    },
+    "doubling1d": {
+        **copy.deepcopy(LOW_DIM_METHOD_GRIDSEARCH_INFO),
+        "StochasticMap": copy.deepcopy(STOCHASTIC_MAP_LOW_DIM_GRIDSEARCH_INFO),
+    },
+    "lorenz96": {
+        **copy.deepcopy(L96_METHOD_GRIDSEARCH_INFO),
+        "StochasticMap": copy.deepcopy(STOCHASTIC_MAP_L96_GRIDSEARCH_INFO),
+    },
 }
 
 

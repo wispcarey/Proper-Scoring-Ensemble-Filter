@@ -1,6 +1,8 @@
 # === User Specific Directories ===
-save/
-data/
+/save/
+/data/
+/artifacts/
+/dist/
 old codes/
 other codes/
 *.err

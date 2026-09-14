@@ -31,7 +31,7 @@ def test_required_loss_names_are_available():
     assert compute_loss(ens, truth, "nl2").item() == 0.0
 
 
-def test_rank_hist_freq_var_is_normalized_per_projection():
+def test_rank_hist_freq_var_averages_raw_component_variances():
     ens = torch.tensor(
         [
             [
@@ -43,16 +43,14 @@ def test_rank_hist_freq_var_is_normalized_per_projection():
         ]
     )
     truth = torch.tensor([[[1.0, 0.0], [-1.0, 0.0], [3.0, 0.0], [1.5, 0.0]]])
-    directions = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
 
     stats = compute_ensemble_rank_histogram(
         ens_states=ens,
         true_states=truth,
-        projection_directions=directions,
         tie_break="midpoint",
     )
 
-    assert stats["projection_sample_counts"].tolist() == [4, 4]
-    assert stats["counts_by_projection"].tolist() == [[1, 2, 1], [4, 0, 0]]
-    assert torch.allclose(stats["freq_var_by_projection"], torch.tensor([0.25, 4.0]))
-    assert abs(stats["freq_var"] - 2.125) < 1e-6
+    assert stats["sample_counts_by_dim"].tolist() == [4, 4]
+    assert stats["counts_by_dim"].tolist() == [[1, 2, 1], [4, 0, 0]]
+    assert torch.allclose(stats["freq_var_by_dim"], torch.tensor([1 / 72, 2 / 9]))
+    assert abs(stats["freq_var"] - 17 / 144) < 1e-6

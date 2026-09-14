@@ -32,26 +32,12 @@ def dist2coeff(dists, radius, tag=None):
     if radius is None:
         return torch.ones_like(dists)
     
-    coeffs = torch.zeros(dists.shape, device=dists.device)
+    coeffs = torch.zeros_like(dists)
 
     if tag is None:
         tag = "GC"
 
-    if tag == "Gauss":
-        R = radius
-        coeffs = torch.exp(-0.5 * (dists / R) ** 2)
-    elif tag == "Exp":
-        R = radius
-        coeffs = torch.exp(-0.5 * (dists / R) ** 3)
-    elif tag == "Cubic":
-        R = radius * 1.87
-        inds = dists <= R
-        coeffs[inds] = (1 - (dists[inds] / R) ** 3) ** 3
-    elif tag == "Quadro":
-        R = radius * 1.64
-        inds = dists <= R
-        coeffs[inds] = (1 - (dists[inds] / R) ** 4) ** 4
-    elif tag == "GC":
+    if tag == "GC":
         R = radius * 1.82
         ind1 = dists <= R
         r2 = (dists[ind1] / R) ** 2
@@ -69,12 +55,8 @@ def dist2coeff(dists, radius, tag=None):
             + 4
             - (2 / 3) / r1
         )
-    elif tag == "Step":
-        R = radius
-        inds = dists <= R
-        coeffs[inds] = 1
     else:
-        raise KeyError("No such coeff function.")
+        raise KeyError("The paper covariance-localization kernel is GC.")
 
     return coeffs
 

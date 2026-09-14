@@ -1,14 +1,15 @@
 import numpy as np
 import time
 import os
-import csv
 import re
+import hashlib
+import json
+import warnings
 from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
 import math
-from scipy.special import hyp1f1, gammaln
 from config.dataset_info import DATASET_INFO
 
 from psef.utils.legacy import L63, L96, rk4, DoublingMap1D
@@ -26,25 +27,28 @@ from psef.plotting.visualization import (
 )
 from psef.filters.localization import dist2coeff, create_loc_mat, pairwise_distances
 from psef.losses.scoring_rules import (
+    PAPER_LOSSES,
+    compute_circle_energy_score,
+    compute_circle_energy_distance,
+    unit_circle_embedding,
+    compute_biased_energy_distance,
+    compute_variogram_score,
+    summarize_rank_histogram_counts_by_dim,
+    summarize_rank_histogram_counts_by_trajectory,
     compute_loss,
     compute_es,
     compute_projected_quantile_crps_components,
-    compute_root_mean_variance,
-    compute_spread_error_ratio,
-    compute_spread_error_ratio_minus_1,
     compute_ensemble_rank_histogram,
-    compute_normalized_rank_freq_var_by_projection,
-    sample_projection_directions,
     wasserstein2_multivariate_gaussian,
 )
 from psef.models.architectures import (
     NaiveNetwork,
     SetTransformer,
     Simple_MLP,
-    ConditionTransformerNetwork,
     init_last_linear_constant_output,
 )
-from psef.filters.benchmark_analysis import ensemble_kalman_filter_analysis, bootstrap_particle_filter_analysis
+from psef.filters.benchmark_analysis import ensemble_kalman_filter_analysis, bootstrap_particle_filter_analysis, PF_WEIGHT_VERSION
+from psef.filters.stochastic_map_filter import build_stochastic_map_structure_plan, stochastic_map_filter_analysis
 from typing import Optional, List, Tuple, Dict, Any
 
 from tqdm.auto import tqdm
@@ -60,36 +64,9 @@ DYNAMIC_FIXED_LIMITS_3D = {
 }
 PF_CRPS_STATE_DIMS = 3
 PF_CRPS_PCA_DIMS = 3
-
-
-def _accumulate_rank_histogram_stats(
-    rank_stats: Dict[str, Any],
-    rank_counts_total: torch.Tensor,
-    rank_counts_by_projection_total: torch.Tensor,
-    rank_projection_sample_counts_total: torch.Tensor,
-) -> int:
-    """Accumulate aggregate and per-projection rank-histogram counts."""
-    rank_counts_total += rank_stats["counts"].to(dtype=torch.int64)
-    rank_counts_by_projection_total += rank_stats["counts_by_projection"].to(dtype=torch.int64)
-    rank_projection_sample_counts_total += rank_stats["projection_sample_counts"].to(dtype=torch.int64)
-    return int(rank_stats["total_samples"])
-
-
-def _finalize_normalized_rank_freq_var(
-    rank_counts_by_projection_total: torch.Tensor,
-    rank_projection_sample_counts_total: torch.Tensor,
-    ensemble_size: int,
-) -> Tuple[float, List[float]]:
-    """Finalize RHVar as the mean normalized per-projection frequency variance."""
-    rank_freq_var_by_projection = compute_normalized_rank_freq_var_by_projection(
-        counts_by_projection=rank_counts_by_projection_total,
-        projection_sample_counts=rank_projection_sample_counts_total,
-        ensemble_size=ensemble_size,
-    )
-    finite_mask = torch.isfinite(rank_freq_var_by_projection)
-    if not finite_mask.any():
-        return float("nan"), rank_freq_var_by_projection.tolist()
-    return float(rank_freq_var_by_projection[finite_mask].mean().item()), rank_freq_var_by_projection.tolist()
+PF_POST_SUBSAMPLE_PARTICLE_THRESHOLD = 10_000
+PF_POST_SUBSAMPLE_NUM_GROUPS = 4
+PF_POST_SUBSAMPLE_GROUP_SIZE = 1_000
 
 
 def _sample_true_obs_noise_like(ref_tensor: torch.Tensor, test_noise_gen: torch.Generator) -> torch.Tensor:
@@ -222,7 +199,93 @@ def _safe_pf_obs_fn_name(args) -> str:
 
 
 def _build_pf_cache_dir(args) -> str:
-    return os.path.join("data", str(args.dataset), f"pf_{_safe_pf_obs_fn_name(args)}")
+    cache_dir = os.path.join("data", str(args.dataset), f"pf_{_safe_pf_obs_fn_name(args)}")
+    init_tag = get_test_initialization_tag(args)
+    if init_tag:
+        cache_dir = os.path.join(cache_dir, init_tag)
+    return cache_dir
+
+
+def _validate_pf_verification_cache(
+    payload, path, first_batch, expected_batches=None, allow_legacy=False,
+):
+    """Reject obsolete BPF weights or incompatible trajectory/reference shapes."""
+    if not isinstance(payload, list) or not payload:
+        raise ValueError(f"Invalid PF verification cache: {path}")
+    if expected_batches is not None and len(payload) != expected_batches:
+        raise ValueError(
+            f"PF cache batch count mismatch in {path}: expected {expected_batches}, "
+            f"found {len(payload)}. Use the matching test dataset and batch size."
+        )
+    time_steps, batch_size, state_dim = first_batch.shape
+    legacy_warning_emitted = False
+    for index, entry in enumerate(payload):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid PF verification cache entry in {path} (batch {index}).")
+        version = entry.get("pf_weight_version")
+        if version is None and allow_legacy:
+            if not legacy_warning_emitted:
+                warnings.warn(
+                    f"Using archived PF reference without weight-version metadata: {path}. "
+                    "These particles may predate the corrected BPF weights; results reproduce "
+                    "the archived reference and are not a corrected BPF comparison.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                legacy_warning_emitted = True
+        elif version != PF_WEIGHT_VERSION:
+            legacy_hint = (
+                " For intentional archived-reference reproduction only, explicitly set "
+                "--allow_legacy_pf_cache."
+                if version is None else ""
+            )
+            raise ValueError(
+                f"Outdated PF weights in {path} (batch {index}). Regenerate with "
+                f"gen_pf_results.py; required pf_weight_version={PF_WEIGHT_VERSION}. "
+                f"Reanalyzing an old cache cannot correct its posterior particles.{legacy_hint}"
+            )
+        means = entry.get("post_means", entry.get("means"))
+        if (
+            not torch.is_tensor(means)
+            or means.ndim != 3
+            or means.shape[0] != time_steps - 1
+            or means.shape[2] != state_dim
+            or not 0 < means.shape[1] <= batch_size
+            or (index < len(payload) - 1 and means.shape[1] != batch_size)
+        ):
+            raise ValueError(
+                f"PF posterior shape mismatch in {path} (batch {index}); expected "
+                f"[T-1, B, D]=[{time_steps - 1}, {batch_size}, {state_dim}] "
+                "with an optional shorter final batch."
+            )
+        cached_shape = tuple(means.shape)
+        covs = entry.get("post_covs", entry.get("covs"))
+        if covs is not None and (
+            not torch.is_tensor(covs) or tuple(covs.shape) != cached_shape + (state_dim,)
+        ):
+            raise ValueError(f"PF posterior covariance shape mismatch in {path} (batch {index}).")
+        quantiles = entry.get("post_quantiles")
+        if quantiles is not None:
+            probs = entry.get("quantile_probs")
+            if (
+                not torch.is_tensor(quantiles)
+                or quantiles.ndim != 4
+                or tuple(quantiles.shape[:3]) != cached_shape
+                or not torch.is_tensor(probs)
+                or probs.ndim != 1
+                or probs.numel() != quantiles.shape[-1]
+            ):
+                raise ValueError(f"PF posterior quantile shape mismatch in {path} (batch {index}).")
+        samples = entry.get("post_subsamples")
+        if samples is not None and (
+            not torch.is_tensor(samples)
+            or samples.ndim != 5
+            or tuple(samples.shape[:2]) != cached_shape[:2]
+            or samples.shape[-1] != state_dim
+            or samples.shape[2] <= 0
+            or samples.shape[3] <= 0
+        ):
+            raise ValueError(f"PF posterior subsample shape mismatch in {path} (batch {index}).")
 
 
 def _load_cached_pf_avg_results(loader, args):
@@ -256,7 +319,151 @@ def _load_cached_pf_avg_results(loader, args):
             f"Please run generate_and_cache_pf_results() first."
         )
     print(f"Loading cached PF results ({'avg' if use_avg_cache else f'seed={pf_verification_seed}'}) from: {cache_filepath}")
-    return torch.load(cache_filepath, map_location=args.device, weights_only=True)
+
+    # New PF caches can contain several GiB of posterior subsamples.  Load the
+    # archive on CPU (memory-mapped when supported), keep only that large field
+    # there, and move the compact summary tensors used by existing verification
+    # code to the requested device.
+    try:
+        cached_data = torch.load(
+            cache_filepath,
+            map_location="cpu",
+            weights_only=True,
+            mmap=True,
+        )
+    except (TypeError, RuntimeError, ValueError):
+        try:
+            cached_data = torch.load(cache_filepath, map_location="cpu", weights_only=True)
+        except TypeError:
+            cached_data = torch.load(cache_filepath, map_location="cpu")
+
+    _validate_pf_verification_cache(
+        cached_data,
+        cache_filepath,
+        first_batch_for_shape,
+        expected_batches=len(loader) if hasattr(loader, "__len__") else None,
+        allow_legacy=bool(getattr(args, "allow_legacy_pf_cache", False)),
+    )
+    expected_init_config = get_test_initialization_config(args)
+    if expected_init_config["mode"] == "random":
+        if not isinstance(cached_data, list) or not cached_data:
+            raise ValueError(
+                f"Random-initialization PF cache has invalid contents: {cache_filepath}"
+            )
+        expected_num_trajectories = int(expected_init_config["num_trajectories"])
+        expected_state_dim = int(expected_init_config["state_dim"])
+        if int(first_batch_for_shape.shape[-1]) != expected_state_dim:
+            raise ValueError(
+                "PF verification loader state dimension does not match the requested "
+                "random-initialization plan."
+            )
+        if batch_size <= 0:
+            raise ValueError("PF verification loader has an empty first batch.")
+        expected_num_batches = math.ceil(expected_num_trajectories / batch_size)
+        if len(cached_data) != expected_num_batches:
+            raise ValueError(
+                "PF cache batch count does not match the requested random-initialization "
+                f"plan: expected {expected_num_batches}, found {len(cached_data)} "
+                f"in {cache_filepath}."
+            )
+
+        expected_plan = _make_test_initialization_plan(
+            args,
+            num_trajectories=expected_num_trajectories,
+            state_dim=expected_state_dim,
+        )
+        trajectory_start = 0
+        for batch_index, entry in enumerate(cached_data):
+            cached_init_config = (
+                entry.get("test_initialization_config")
+                if isinstance(entry, dict)
+                else None
+            )
+            if cached_init_config != expected_init_config:
+                raise ValueError(
+                    "PF cache initialization metadata does not match the requested "
+                    f"fixed-seed random plan (batch={batch_index}, file={cache_filepath})."
+                )
+            expected_batch_size = min(
+                batch_size,
+                expected_num_trajectories - trajectory_start,
+            )
+            expected_shape = (
+                expected_batch_size,
+                1,
+                expected_state_dim,
+            )
+            cached_offset = entry.get("test_initialization_offset")
+            cached_multiplier = entry.get("test_initialization_std_multiplier")
+            if (
+                not torch.is_tensor(cached_offset)
+                or tuple(cached_offset.shape) != expected_shape
+                or not torch.is_tensor(cached_multiplier)
+                or tuple(cached_multiplier.shape) != expected_shape
+            ):
+                raise ValueError(
+                    "PF cache initialization parameters have invalid shapes for the "
+                    f"requested plan (batch={batch_index}, expected={expected_shape}, "
+                    f"file={cache_filepath})."
+                )
+
+            trajectory_end = trajectory_start + expected_batch_size
+            expected_offset = expected_plan["offsets"][
+                trajectory_start:trajectory_end
+            ].to(dtype=cached_offset.dtype)
+            expected_offset = _clamp_to_open_interval(
+                expected_offset,
+                expected_init_config["mean_offset_low"],
+                expected_init_config["mean_offset_high"],
+            ).unsqueeze(1)
+            expected_multiplier = expected_plan["std_multipliers"][
+                trajectory_start:trajectory_end
+            ].to(dtype=cached_multiplier.dtype)
+            expected_multiplier = _clamp_to_open_interval(
+                expected_multiplier,
+                expected_init_config["std_multiplier_low"],
+                expected_init_config["std_multiplier_high"],
+            ).unsqueeze(1)
+            if not torch.equal(cached_offset.cpu(), expected_offset.cpu()):
+                raise ValueError(
+                    "PF cache mean offsets do not match the requested fixed-seed "
+                    f"random plan (batch={batch_index}, file={cache_filepath})."
+                )
+            if not torch.equal(cached_multiplier.cpu(), expected_multiplier.cpu()):
+                raise ValueError(
+                    "PF cache std multipliers do not match the requested fixed-seed "
+                    f"random plan (batch={batch_index}, file={cache_filepath})."
+                )
+            trajectory_start = trajectory_end
+
+        if trajectory_start != expected_num_trajectories:
+            raise ValueError(
+                "PF cache initialization parameters do not cover every requested "
+                f"trajectory in {cache_filepath}."
+            )
+
+    if use_avg_cache and isinstance(cached_data, list):
+        # Independent raw draws do not have an elementwise averaged meaning.
+        # New averaged caches omit this key; also sanitize any avg file made by
+        # an older analyzer that copied one seed's field through unchanged.
+        for entry in cached_data:
+            if isinstance(entry, dict):
+                entry.pop("post_subsamples", None)
+
+    def _move_value(value, parent_key=None):
+        if torch.is_tensor(value):
+            if parent_key == "post_subsamples":
+                return value
+            return value.to(device=args.device)
+        if isinstance(value, dict):
+            return {key: _move_value(item, parent_key=key) for key, item in value.items()}
+        if isinstance(value, list):
+            return [_move_value(item, parent_key=parent_key) for item in value]
+        if isinstance(value, tuple):
+            return tuple(_move_value(item, parent_key=parent_key) for item in value)
+        return value
+
+    return _move_value(cached_data)
 
 
 def _setup_mixed_precision(args):
@@ -668,6 +875,7 @@ def _compute_dynamic_quantile_sed_from_pf_post(
     max_state_dims: int = PF_CRPS_STATE_DIMS,
     max_pca_dims: int = PF_CRPS_PCA_DIMS,
     return_details: bool = False,
+    dataset: Optional[str] = None,
 ) -> Any:
     """
     Compute dynamic quantile-based SED for one batch.
@@ -721,7 +929,7 @@ def _compute_dynamic_quantile_sed_from_pf_post(
     post_means = _get_pf_cached_post_means(pf_entry)
     if post_means is not None:
         post_means = torch.as_tensor(post_means, device=ens_post.device, dtype=ens_post.dtype)
-    if post_pca_quantiles is not None and pca_dirs is not None and post_means is not None:
+    if dataset != "doubling1d" and post_pca_quantiles is not None and pca_dirs is not None and post_means is not None:
         t_use_pca = min(int(t_use), int(post_pca_quantiles.shape[0]), int(pca_dirs.shape[0]))
         b_use_pca = min(int(b_use), int(post_pca_quantiles.shape[1]), int(pca_dirs.shape[1]))
         t_use_pca = min(int(t_use_pca), int(post_means.shape[0]))
@@ -743,6 +951,7 @@ def _compute_dynamic_quantile_sed_from_pf_post(
             pca_projection_offsets=pca_offsets_use,
             max_state_dims=max_state_dims,
             max_pca_dims=max_pca_dims,
+            geometry="circle" if dataset == "doubling1d" else None,
         )
     except Exception as exc:
         print(f"Warning: failed to compute quantile SED from PF cache ({exc}). Returning NaN.")
@@ -849,6 +1058,7 @@ def _compute_dynamic_quantile_sed_from_pf_post_step(
     max_state_dims: int = PF_CRPS_STATE_DIMS,
     max_pca_dims: int = PF_CRPS_PCA_DIMS,
     return_details: bool = False,
+    dataset: Optional[str] = None,
 ) -> Any:
     """Stepwise version of PF-SED used by running test metrics."""
     out = _empty_pf_sed_breakdown(
@@ -884,7 +1094,8 @@ def _compute_dynamic_quantile_sed_from_pf_post_step(
     pca_dirs = pf_metric_cache.get("pca_dirs", None)
     post_means = pf_metric_cache.get("post_means", None)
     if (
-        post_pca_quantiles is not None
+        dataset != "doubling1d"
+        and post_pca_quantiles is not None
         and pca_dirs is not None
         and post_means is not None
         and 0 <= int(step_idx) < int(post_pca_quantiles.shape[0])
@@ -914,6 +1125,7 @@ def _compute_dynamic_quantile_sed_from_pf_post_step(
             pca_projection_offsets=pca_offsets_use,
             max_state_dims=max_state_dims,
             max_pca_dims=max_pca_dims,
+            geometry="circle" if dataset == "doubling1d" else None,
         )
     except Exception as exc:
         print(f"Warning: failed to compute stepwise quantile SED from PF cache ({exc}). Returning NaN.")
@@ -945,10 +1157,8 @@ def _init_running_test_batch_metrics() -> Dict[str, List[torch.Tensor]]:
     return {
         "rmse": [],
         "rms": [],
-        "rmv": [],
-        "spread_error_ratio": [],
-        "spread_error_ratio_minus_1": [],
         "es1": [],
+        "vs": [],
         "truth_norm": [],
         "pf_sed": [],
         "pf_sed_state_mean": [],
@@ -963,6 +1173,9 @@ def _record_running_test_batch_step(
     ens_step: torch.Tensor,
     true_step: torch.Tensor,
     pf_sed_breakdown: Optional[Dict[str, torch.Tensor]] = None,
+    vs_p: float = 1.0,
+    geometry: Optional[str] = None,
+    dataset: Optional[str] = None,
 ) -> None:
     """Record one step of test metrics without storing the full trajectory ensemble."""
     if ens_step.ndim != 3 or true_step.ndim != 2:
@@ -971,20 +1184,24 @@ def _record_running_test_batch_step(
             f"{tuple(ens_step.shape)} and {tuple(true_step.shape)}"
         )
 
-    step_ens = ens_step.unsqueeze(0)
-    step_truth = true_step.unsqueeze(0)
+    metric_ens_step, metric_true_step = _prepare_test_metric_geometry(
+        ens_states=ens_step,
+        true_states=true_step,
+        geometry=geometry,
+        dataset=dataset,
+    )
+    step_ens = metric_ens_step.unsqueeze(0)
+    step_truth = metric_true_step.unsqueeze(0)
     finite_rows = torch.isfinite(ens_step).all(dim=(1, 2))
     if not finite_rows.any():
         nan_vec = torch.full((ens_step.shape[0],), float("nan"), device=ens_step.device, dtype=torch.float32)
-        rms_step = torch.sqrt(torch.mean(true_step ** 2, dim=-1))
-        truth_norm_step = torch.norm(true_step, p=2, dim=-1)
+        rms_step = torch.sqrt(torch.mean(metric_true_step ** 2, dim=-1))
+        truth_norm_step = torch.norm(metric_true_step, p=2, dim=-1)
 
         metric_store["rmse"].append(nan_vec)
         metric_store["rms"].append(rms_step.to(torch.float32))
-        metric_store["rmv"].append(nan_vec)
-        metric_store["spread_error_ratio"].append(nan_vec)
-        metric_store["spread_error_ratio_minus_1"].append(nan_vec)
         metric_store["es1"].append(nan_vec)
+        metric_store["vs"].append(nan_vec)
         metric_store["truth_norm"].append(truth_norm_step.to(torch.float32))
 
         if pf_sed_breakdown is not None:
@@ -995,21 +1212,24 @@ def _record_running_test_batch_step(
             metric_store["pf_sed_pca_dims"].append(pf_sed_breakdown["pca_dims"].to(torch.float32))
         return
 
-    ens_mean = torch.mean(ens_step, dim=1)
-    rmse_step = torch.sqrt(torch.mean((ens_mean - true_step) ** 2, dim=-1))
-    rms_step = torch.sqrt(torch.mean(true_step ** 2, dim=-1))
-    rmv_step = compute_root_mean_variance(step_ens)[0]
-    ser_step = compute_spread_error_ratio(step_ens, step_truth)[0]
-    ser_minus_1_step = compute_spread_error_ratio_minus_1(step_ens, step_truth)[0]
-    es1_step = _compute_energy_score_step(ens_step=ens_step, true_step=true_step, norm_p=1).to(torch.float32)
-    truth_norm_step = torch.norm(true_step, p=2, dim=-1)
+    ens_mean = torch.mean(metric_ens_step, dim=1)
+    rmse_step = torch.sqrt(torch.mean((ens_mean - metric_true_step) ** 2, dim=-1))
+    rms_step = torch.sqrt(torch.mean(metric_true_step ** 2, dim=-1))
+    if geometry == "circle" or dataset == "doubling1d":
+        es1_step = compute_circle_energy_score(ens_step, true_step).to(torch.float32)
+    else:
+        es1_step = _compute_energy_score_step(
+            ens_step=metric_ens_step,
+            true_step=metric_true_step,
+            norm_p=1,
+        ).to(torch.float32)
+    vs_step = compute_variogram_score(step_ens, step_truth, p=vs_p)[0].to(torch.float32)
+    truth_norm_step = torch.norm(metric_true_step, p=2, dim=-1)
 
     metric_store["rmse"].append(rmse_step.to(torch.float32))
     metric_store["rms"].append(rms_step.to(torch.float32))
-    metric_store["rmv"].append(rmv_step.to(torch.float32))
-    metric_store["spread_error_ratio"].append(ser_step.to(torch.float32))
-    metric_store["spread_error_ratio_minus_1"].append(ser_minus_1_step.to(torch.float32))
     metric_store["es1"].append(es1_step)
+    metric_store["vs"].append(vs_step)
     metric_store["truth_norm"].append(truth_norm_step.to(torch.float32))
 
     if pf_sed_breakdown is not None:
@@ -1040,10 +1260,8 @@ def _finalize_running_test_batch_metrics(
 
     rmse_steps = _stack_steps("rmse")
     rms_steps = _stack_steps("rms")
-    rmv_steps = _stack_steps("rmv")
-    ser_steps = _stack_steps("spread_error_ratio")
-    ser_minus_1_steps = _stack_steps("spread_error_ratio_minus_1")
     es1_steps = _stack_steps("es1")
+    vs_steps = _stack_steps("vs")
     truth_norm_steps = _stack_steps("truth_norm")
 
     rrmse_step_vals, rrmse_val = _compute_relative_metric_variants(
@@ -1089,11 +1307,10 @@ def _finalize_running_test_batch_metrics(
         "rrmse_val": rrmse_val,
         "rmse_val": torch.mean(rmse_steps, dim=0),
         "rms_val": torch.mean(rms_steps, dim=0),
-        "rmv_val": torch.nanmean(rmv_steps, dim=0),
-        "spread_error_ratio_val": torch.nanmean(ser_steps, dim=0),
-        "spread_error_ratio_minus_1_val": torch.nanmean(ser_minus_1_steps, dim=0),
         "es1_steps": es1_steps,
         "es1_val": torch.mean(es1_steps, dim=0),
+        "vs_steps": vs_steps,
+        "vs_val": torch.mean(vs_steps, dim=0),
         "truth_norm_steps": truth_norm_steps,
         "res1_step_vals": res1_step_vals,
         "res1_val": res1_val,
@@ -1251,8 +1468,6 @@ def _plot_pf_style_projections_from_cache(
                 posterior_tensor=post_cloud.detach().cpu(),
                 num_samples_plot=min(1000000, int(getattr(args, "pf_N", post_cloud.shape[2]))),
                 prefix=prefix,
-                num_swd_reference_samples=getattr(args, "pf_plot_swd_samples", 1000000),
-                num_swd_directions=getattr(args, "pf_plot_swd_directions", 50),
                 plot_indices=[0],
                 history_traj=true_tensor[1:step_label + 1, b:b + 1, :].detach().cpu(),
                 true_state=true_state,
@@ -1887,7 +2102,7 @@ def _plot_test_visualizations(
             idx_tag = f"g{batch_start_index + bidx}" if global_index_naming else f"b{bidx}"
             fig_name_b = f"{fig_name}_{idx_tag}" if multi_bidx else fig_name
 
-            if args.dataset == "doubling1d":
+            if args.dataset in {"doubling1d", "complex2d"}:
                 _plot_last_three_steps_ring(
                     args,
                     ens_traj,
@@ -2057,146 +2272,70 @@ def _build_ienks_model_args(args, forward_fun):
 
 
 def set_models(args):
-    localization_init_logit = 8.0
+    """Build the five checkpoint-compatible components of the paper models."""
+    if args.st_type != 'joint':
+        raise ValueError("The public models use st_type='joint'.")
     has_loc_geometry = (
         getattr(args, 'num_dist', 0) > 0
         and getattr(args, 'Lvy', None) is not None
         and getattr(args, 'Lyy', None) is not None
     )
-    # set models
     if args.v == 'CorrTerms':
-        model = Simple_MLP(d_input=args.input_dim, d_output=args.obs_dim + args.ori_dim, num_hidden_layers=3).to(args.device)
-    elif args.v == 'EtE' or args.v == 'EtE-LRes':
-        model = Simple_MLP(d_input=args.input_dim, d_output=args.ori_dim, num_hidden_layers=4).to(args.device)
-    elif args.v == 'EtE2':
-        model = ConditionTransformerNetwork(u_dim=args.ori_dim + args.obs_dim, y_dim=args.obs_dim, output_dim=args.ori_dim, hidden_dim=args.hidden_dim, 
-                                            num_blocks=4, num_heads=8, ff_expansion=2).to(args.device)
-    else:
+        model = Simple_MLP(args.input_dim, args.obs_dim + args.ori_dim, num_hidden_layers=3).to(args.device)
+    elif args.v == 'EtE-LRes':
+        model = Simple_MLP(args.input_dim, args.ori_dim, num_hidden_layers=4).to(args.device)
+    elif args.v in {'EnKF', 'ESRF', 'LETKF', 'BPF', 'iEnKS-PertObs', 'iEnKS-Sqrt', 'StochasticMap'}:
         model = NaiveNetwork(1)
-    if args.no_localization or args.v.startswith('EtE') or not has_loc_geometry:
+    else:
+        raise ValueError("Neural architecture must be 'EtE-LRes' or 'CorrTerms'.")
+    if args.no_localization or args.v == 'EtE-LRes' or not has_loc_geometry:
         local_model = NaiveNetwork(1)
     else:
-        local_model = Simple_MLP(d_input=args.local_input_dim, d_output=args.num_dist, num_hidden_layers=2).to(args.device)
-    if args.v == 'EtE2':
-        st_model1 = NaiveNetwork(1)
-        st_model2 = NaiveNetwork(1)
-        
+        local_model = Simple_MLP(args.local_input_dim, args.num_dist, num_hidden_layers=2).to(args.device)
+    st_model1 = SetTransformer(
+        input_dim=args.ori_dim + args.obs_dim, num_heads=8,
+        num_inds=args.st_num_seeds, output_dim=args.st_output_dim * 2,
+        hidden_dim=args.hidden_dim, num_layers=3, freeze_WQ=not args.unfreeze_WQ,
+    ).to(args.device)
+    st_model2 = NaiveNetwork(1)
+    if args.v == 'EtE-LRes':
         infl_model = NaiveNetwork(1)
     else:
-        if args.st_type == 'separate':
-            st_model1 = SetTransformer(input_dim=args.ori_dim, num_heads=8, num_inds=args.st_num_seeds, output_dim=args.st_output_dim, 
-                                        hidden_dim=args.hidden_dim, num_layers=2, freeze_WQ=not args.unfreeze_WQ).to(args.device)
-            st_model2 = SetTransformer(input_dim=args.obs_dim, num_heads=8, num_inds=args.st_num_seeds, output_dim=args.st_output_dim, 
-                                        hidden_dim=args.hidden_dim, num_layers=2, freeze_WQ=not args.unfreeze_WQ).to(args.device)
-            if args.v.startswith('EtE'):
-                infl_model = NaiveNetwork(1)
-            else:
-                infl_model = Simple_MLP(d_input=args.ori_dim + args.st_output_dim, d_output=args.ori_dim, num_hidden_layers=2).to(args.device)
-        elif args.st_type == 'state_only':
-            st_model1 = SetTransformer(input_dim=args.ori_dim, num_heads=8, num_inds=args.st_num_seeds, output_dim=args.st_output_dim, 
-                                        hidden_dim=args.hidden_dim, num_layers=2, freeze_WQ=not args.unfreeze_WQ).to(args.device)
-            st_model2 = NaiveNetwork(1)
-            if args.v.startswith('EtE'):
-                infl_model = NaiveNetwork(1)
-            else:
-                infl_model = Simple_MLP(d_input=args.ori_dim + args.st_output_dim, d_output=args.ori_dim, num_hidden_layers=2).to(args.device)
-        elif args.st_type == 'joint':
-            st_model1 = SetTransformer(input_dim=args.ori_dim + args.obs_dim, num_heads=8, num_inds=args.st_num_seeds, output_dim=args.st_output_dim * 2, 
-                                        hidden_dim=args.hidden_dim, num_layers=3, freeze_WQ=not args.unfreeze_WQ).to(args.device)
-            st_model2 = NaiveNetwork(1)
-            if args.v.startswith('EtE'):
-                infl_model = NaiveNetwork(1)
-            else:
-                infl_model = Simple_MLP(d_input=args.ori_dim + 2 * args.st_output_dim, d_output=args.ori_dim, num_hidden_layers=2).to(args.device)
-        else:
-            st_model1, st_model2, infl_model, local_model = NaiveNetwork(1), NaiveNetwork(1), NaiveNetwork(1), NaiveNetwork(1)
+        infl_model = Simple_MLP(args.ori_dim + 2 * args.st_output_dim, args.ori_dim, num_hidden_layers=2).to(args.device)
     if getattr(args, 'correction_init', 'zero_output') == 'zero_output' and args.v in ['CorrTerms', 'EtE-LRes']:
         init_last_linear_constant_output(model, bias_value=0.0)
-    if getattr(args, 'infl_init', 'zero_output') == 'zero_output' and args.v == 'CorrTerms' and not isinstance(infl_model, NaiveNetwork):
+    if getattr(args, 'infl_init', 'zero_output') == 'zero_output' and args.v == 'CorrTerms':
         init_last_linear_constant_output(infl_model, bias_value=0.0)
     if getattr(args, 'localization_init', 'large_output') == 'large_output' and not isinstance(local_model, NaiveNetwork):
-        init_last_linear_constant_output(local_model, bias_value=localization_init_logit)
+        init_last_linear_constant_output(local_model, bias_value=8.0)
     if args.use_data_parallel:
-        model, infl_model, local_model, st_model1, st_model2 = \
-            nn.DataParallel(model), nn.DataParallel(infl_model), nn.DataParallel(local_model), nn.DataParallel(st_model1), nn.DataParallel(st_model2)
+        model, infl_model, local_model, st_model1, st_model2 = [
+            nn.DataParallel(m) for m in (model, infl_model, local_model, st_model1, st_model2)
+        ]
     model_list = [model, infl_model, local_model, st_model1, st_model2]
-    total_params = sum(sum(p.numel() for p in model.parameters()) for model in model_list)
-    print(f'Total number of parameters: {total_params}')
-    
+    if getattr(args, 'print_model_summary', True):
+        print(f'Total number of parameters: {sum(p.numel() for m in model_list for p in m.parameters())}')
     return model_list
 
-def _get_model_inputs(args, st_model1, st_model2, ens_v_f, hv, obs_y):
-    """Prepare input tensors for the models based on args.st_type."""
-    N_ens = ens_v_f.shape[1]
-    
-    if args.noise_st_input:
-        st_input_2 = hv + args.sigma_y * torch.randn_like(obs_y, device=args.device)
-    else:
-        st_input_2 = hv
-    
-    if args.mlp_y_type == 'obs':
-        mlp_y_input = obs_y.expand(-1, N_ens, -1)
-    elif args.mlp_y_type == 'innov':
-        mlp_y_input = obs_y.expand(-1, N_ens, -1) - hv
-    elif args.mlp_y_type == 'noise_innov':
-        mlp_y_input = obs_y.expand(-1, N_ens, -1) - hv - args.sigma_y * torch.randn_like(obs_y, device=args.device)
-    else:
-        raise ValueError("args.mlp_y_type must be one within 'obs', 'innov', 'noise_innov'.")
-    
-    
-    if args.v == 'EtE2':
-        nn_input_cat_list = [ens_v_f, st_input_2]
-        nn_input = torch.cat(nn_input_cat_list, dim=-1)
-    else:
-        # Initialize lists to avoid NameError
-        local_nn_input_cat_list = []
-        infl_nn_input_cat_list = []
 
-        if args.st_type == 'state_only':
-            ens_nn_output = st_model1(ens_v_f)
-            nn_input_cat_list = [ens_v_f, hv, mlp_y_input, ens_nn_output.unsqueeze(1).expand(-1, N_ens, -1)]
-            if args.v == 'CorrTerms':
-                local_nn_input_cat_list = [obs_y.squeeze(1), ens_nn_output] if args.obs_in_loc else [ens_nn_output]
-                infl_nn_input_cat_list = [ens_v_f, ens_nn_output.unsqueeze(1).expand(-1, N_ens, -1)]
-            st_output_dim_actual = args.st_output_dim
-            
-        elif args.st_type == 'separate':
-            ens_nn_output = st_model1(ens_v_f)
-            ens_o_nn_output = st_model2(st_input_2)
-            nn_input_cat_list = [ens_v_f, hv, obs_y.expand(-1, N_ens, -1), ens_nn_output.unsqueeze(1).expand(-1, N_ens, -1), ens_o_nn_output.unsqueeze(1).expand(-1, N_ens, -1)]
-            if args.v == 'CorrTerms':
-                local_nn_input_cat_list = [obs_y.squeeze(1), ens_nn_output, ens_o_nn_output] if args.obs_in_loc else [ens_nn_output, ens_o_nn_output]
-                infl_nn_input_cat_list = [ens_v_f, ens_nn_output.unsqueeze(1).expand(-1, N_ens, -1)]
-            st_output_dim_actual = args.st_output_dim
-            
-        elif args.st_type == 'joint':
-            ens_nn_output = st_model1(torch.cat([ens_v_f, st_input_2], dim=-1))
-            nn_input_cat_list = [ens_v_f, hv, mlp_y_input, ens_nn_output.unsqueeze(1).expand(-1, N_ens, -1)]
-            if args.v == 'CorrTerms':
-                local_nn_input_cat_list = [obs_y.squeeze(1), ens_nn_output] if args.obs_in_loc else [ens_nn_output]
-                infl_nn_input_cat_list = [ens_v_f, ens_nn_output.unsqueeze(1).expand(-1, N_ens, -1)]
-            st_output_dim_actual = args.st_output_dim * 2
-            
-        else:
-            raise ValueError(f"Unknown args.st_type: {args.st_type}")
-        nn_input = torch.cat(nn_input_cat_list, dim=-1).view(-1, args.input_dim)
-    
+def _get_model_inputs(args, st_model1, st_model2, ens_v_f, hv, obs_y):
+    """Encode the joint forecast state/observation ensemble."""
+    N_ens = ens_v_f.shape[1]
+    mlp_y_input = obs_y.expand(-1, N_ens, -1)
+    ens_nn_output = st_model1(torch.cat([ens_v_f, hv], dim=-1))
+    encoded = ens_nn_output.unsqueeze(1).expand(-1, N_ens, -1)
+    nn_input = torch.cat([ens_v_f, hv, mlp_y_input, encoded], dim=-1).reshape(-1, args.input_dim)
     if args.v == 'CorrTerms':
-        # These are only computed and returned if needed
-        local_nn_input = torch.cat(local_nn_input_cat_list, dim=-1)
-        infl_nn_input = torch.cat(infl_nn_input_cat_list, dim=-1).view(-1, args.ori_dim + st_output_dim_actual)
+        local_nn_input = ens_nn_output
+        infl_nn_input = torch.cat([ens_v_f, encoded], dim=-1).reshape(-1, args.ori_dim + 2 * args.st_output_dim)
         return nn_input, local_nn_input, infl_nn_input
-    elif args.v == 'EtE' or args.v == 'EtE-LRes':
-        return nn_input, None, None # Return None for unused values
-    elif args.v == 'EtE2':
-        return nn_input, obs_y.squeeze(1), None
-    else:
-        raise NotImplementedError(f"args.v = {args.v} is not implemented.")
+    return nn_input, None, None
+
 
 def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, mean_ens_v_f, mean_hv, sigma_y=None, infl=1.0, loc_radius=None):
     """
     Process the analysis ensemble step.
-    
+
     Inputs:
         args: Argument parser with config (must contain Lvy/Lyy for EnKF/LETKF loc).
         model_list: List of neural networks.
@@ -2216,41 +2355,38 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
     """
     if sigma_y is None:
         sigma_y = args.sigma_y
-        
+
     if isinstance(sigma_y, torch.Tensor):
-        sigma_y = sigma_y.detach().to(args.device)
+        sigma_y = sigma_y.detach().to(device=ens_v_f.device, dtype=ens_v_f.dtype)
     else:
-        sigma_y = torch.tensor(sigma_y, dtype=torch.float32).to(args.device)
-    
+        sigma_y = torch.tensor(sigma_y, dtype=ens_v_f.dtype, device=ens_v_f.device)
+
     model, infl_model, local_model, st_model1, st_model2 = model_list
     B, N_ens, D_state = ens_v_f.shape
     d_obs = hv.shape[2]
-    
+
     # Handle sigma_y shape
     if sigma_y.ndim == 0:
         sigma_y = sigma_y.expand(B).view(B, 1, 1)
     else:
         sigma_y = sigma_y.view(B, 1, 1)
-    
-    loc_nn_output = None 
+
+    loc_nn_output = None
 
     if args.v == 'CorrTerms':
         nn_input, local_nn_input, infl_nn_input = _get_model_inputs(
             args, st_model1, st_model2, ens_v_f, hv, obs_y
         )
-        
+
         nn_output = model(nn_input).view(B, N_ens, -1)
         infl_output = infl_model(infl_nn_input).view(B, N_ens, -1)
-        
-        if hasattr(args, 'zero_infl') and args.zero_infl:
-            Vnn1 = ens_v_f
-        else:
-            Vnn1 = ens_v_f + infl_output
+
+        Vnn1 = ens_v_f + infl_output
         Vnn2 = ens_v_f - mean_ens_v_f + nn_output[:, :, :D_state]
         Ynn = hv - mean_hv + nn_output[:, :, D_state:]
 
-        R_cov = (sigma_y.view(B, 1, 1) ** 2) * torch.eye(d_obs, device=args.device).unsqueeze(0).repeat(B, 1, 1)
-        
+        R_cov = (sigma_y.view(B, 1, 1) ** 2) * torch.eye(d_obs, device=args.device, dtype=ens_v_f.dtype).unsqueeze(0).repeat(B, 1, 1)
+
         can_use_loc = (
             (not args.no_localization)
             and args.diff_dist is not None
@@ -2260,50 +2396,36 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
         )
 
         if not can_use_loc:
-            K1 = torch.bmm(Vnn2.transpose(1, 2), Ynn) 
+            K1 = torch.bmm(Vnn2.transpose(1, 2), Ynn)
             K2 = torch.bmm(Ynn.transpose(1, 2), Ynn) + R_cov * (N_ens - 1)
         else:
             loc_nn_output = torch.sigmoid(local_model(local_nn_input)) * args.loc_max_val
             loc_mat_vy = create_loc_mat(loc_nn_output, args.diff_dist, args.Lvy)
             loc_mat_yy = create_loc_mat(loc_nn_output, args.diff_dist, args.Lyy)
-            
+
             K1 = torch.bmm(Vnn2.transpose(1, 2), Ynn) * loc_mat_vy
             K2 = torch.bmm(Ynn.transpose(1, 2), Ynn) * loc_mat_yy + R_cov * (N_ens - 1)
-        
+
         K = torch.bmm(K1, torch.inverse(K2))
         current_analyzed_ens_v_a = Vnn1 + torch.bmm(ens_i_innov, K.transpose(1, 2))
-    
-    elif args.v == 'EtE':
-        nn_input, _, _ = _get_model_inputs(
-            args, st_model1, st_model2, ens_v_f, hv, obs_y
-        )
-        nn_output = model(nn_input).view(B, N_ens, -1)
-        current_analyzed_ens_v_a = nn_output
-        
+
     elif args.v == 'EtE-LRes':
         nn_input, _, _ = _get_model_inputs(
             args, st_model1, st_model2, ens_v_f, hv, obs_y
         )
         nn_output = model(nn_input).view(B, N_ens, -1)
         current_analyzed_ens_v_a = ens_v_f + nn_output
-        
-    elif args.v == 'EtE2':
-        nn_input, y, _ = _get_model_inputs(
-            args, st_model1, st_model2, ens_v_f, hv, obs_y
-        )
-        nn_output = model(nn_input, y).view(B, N_ens, -1)
-        current_analyzed_ens_v_a = nn_output
-        
+
     elif args.v == 'EnKF':
         Vnn1 = ens_v_f
         Vnn2 = ens_v_f - mean_ens_v_f
         Ynn = hv - mean_hv
 
-        R_cov = (sigma_y.view(B, 1, 1) ** 2) * torch.eye(d_obs, device=args.device).unsqueeze(0).repeat(B, 1, 1)
-        
-        K1 = torch.bmm(Vnn2.transpose(1, 2), Ynn) 
+        R_cov = (sigma_y.view(B, 1, 1) ** 2) * torch.eye(d_obs, device=args.device, dtype=ens_v_f.dtype).unsqueeze(0).repeat(B, 1, 1)
+
+        K1 = torch.bmm(Vnn2.transpose(1, 2), Ynn)
         K2_ens = torch.bmm(Ynn.transpose(1, 2), Ynn)
-        
+
         # Apply Covariance Localization
         if loc_radius is not None and loc_radius > 0:
             if args.Lvy is None or args.Lyy is None:
@@ -2311,14 +2433,14 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
 
             rho_vy = dist2coeff(args.Lvy, loc_radius, tag='GC')
             rho_yy = dist2coeff(args.Lyy, loc_radius, tag='GC')
-            
+
             K1 = K1 * rho_vy.unsqueeze(0)
             K2_ens = K2_ens * rho_yy.unsqueeze(0)
 
         K2 = K2_ens + R_cov * (N_ens - 1)
         K = torch.bmm(K1, torch.inverse(K2))
         current_analyzed_ens_v_a = Vnn1 + torch.bmm(ens_i_innov, K.transpose(1, 2))
-        
+
         # Apply Post-Analysis Inflation
         if infl != 1.0:
             ens_mean = current_analyzed_ens_v_a.mean(dim=1, keepdim=True)
@@ -2331,7 +2453,7 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
         # Prepare Anomalies (B, N_ens, D)
         X_b = ens_v_f - mean_ens_v_f
         Y_b = hv - mean_hv
-        
+
         # Innovation (Mean only, no perturbations for LETKF usually)
         # d_mean: (B, 1, D_obs)
         if mean_hv.shape[1] != 1:
@@ -2342,7 +2464,7 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
 
         # To store the analyzed state for each grid point
         analyzed_cols = []
-        
+
         # Pre-compute Identity matrix
         eye_N = torch.eye(N_ens, device=args.device).unsqueeze(0) # (1, N, N)
 
@@ -2353,40 +2475,40 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
             # args.Lvy[k] is distance from state k to all obs
             dists = args.Lvy[k] # Shape (d_obs,)
             local_obs_idx = torch.where(dists <= loc_radius)[0]
-            
+
             # If no local observations, analysis = forecast
             if len(local_obs_idx) == 0:
                 analyzed_cols.append(ens_v_f[:, :, k:k+1])
                 continue
-            
+
             # 2. Extract Local Quantities
             # Y_loc: (B, N_ens, n_loc)
             Y_loc = Y_b[:, :, local_obs_idx]
-            
+
             # d_loc: (B, 1, n_loc)
             d_loc = d_mean[:, :, local_obs_idx]
-            
+
             # Normalize by R (assuming diagonal sigma)
             # sigma_y is (B, 1, 1), broadcast to (B, 1, n_loc)
             sigma_loc = sigma_y.view(B, 1, 1)
             Y_loc_norm = Y_loc / sigma_loc
             d_loc_norm = d_loc / sigma_loc
-            
+
             # 3. Compute Transform Matrix T
             # Hessian H = (N-1)I + Y_loc_norm @ Y_loc_norm.T
             # Shape: (B, N_ens, N_ens)
             YRY = torch.bmm(Y_loc_norm, Y_loc_norm.transpose(1, 2))
             H = (N_ens - 1) * eye_N + YRY
-            
+
             # Pa = H^-1 (Analysis Covariance in Ensemble Space)
             # Use cholesky or standard inverse. Inverse is safer for general batch.
             Pa = torch.inverse(H)
-            
+
             # 4. Compute Weights
             # Mean weights w_bar: (B, N_ens, 1)
             # w_bar = Pa @ Y_loc_norm @ d_loc_norm.T
             w_bar = torch.bmm(torch.bmm(Pa, Y_loc_norm), d_loc_norm.transpose(1, 2))
-            
+
             # Perturbation weights W_a: (B, N_ens, N_ens)
             # W_a = sqrt(N-1) * Pa^(1/2)
             # Using Eigendecomposition for square root: Pa = V L V^T -> Pa^0.5 = V L^0.5 V^T
@@ -2394,9 +2516,9 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
             L = torch.clamp(L, min=1e-10) # Numerical stability
             Pa_sqrt = torch.bmm(V, torch.diag_embed(torch.sqrt(L)))
             Pa_sqrt = torch.bmm(Pa_sqrt, V.transpose(1, 2))
-            
+
             W_a = math.sqrt(N_ens - 1) * Pa_sqrt
-            
+
             # 5. Update State
             # T = w_bar + W_a (Broadcasting w_bar to all columns)
             # x_a = x_f_mean + X_b @ T
@@ -2407,21 +2529,21 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
             #   Analyzed Ensemble = Mean + Perturbation
             #   Ens_A = (mean_f + X_b^T w_bar) + (X_b^T W_a)
             #   X_b_k: (B, N_ens, 1) -> X_b_k^T: (B, 1, N_ens)
-            
+
             X_b_k_T = X_b[:, :, k:k+1].transpose(1, 2) # (B, 1, N_ens)
-            
+
             # Transform matrix T_total: (B, N_ens, N_ens)
             # Adding w_bar to every column of W_a effectively adds the mean update to every member
-            T_total = W_a + w_bar 
-            
+            T_total = W_a + w_bar
+
             # Apply transform
             # (B, 1, N_ens) @ (B, N_ens, N_ens) -> (B, 1, N_ens) -> transpose -> (B, N_ens, 1)
             update_k = torch.bmm(X_b_k_T, T_total).transpose(1, 2)
-            
+
             analyzed_cols.append(mean_ens_v_f[:, :, k:k+1] + update_k)
-            
+
         current_analyzed_ens_v_a = torch.cat(analyzed_cols, dim=2)
-        
+
         # Apply Post-Analysis Inflation (Consistent with EnKF branch)
         if infl != 1.0:
             ens_mean = current_analyzed_ens_v_a.mean(dim=1, keepdim=True)
@@ -2434,157 +2556,157 @@ def _process_analysis_step(args, model_list, ens_v_f, hv, obs_y, ens_i_innov, me
         ens_v_a = torch.clamp(current_analyzed_ens_v_a, min=-args.clamp, max=args.clamp)
     else:
         ens_v_a = current_analyzed_ens_v_a
-    
+
     return ens_v_a, loc_nn_output
 
+def _get_training_loss(args):
+    """Resolve one paper objective from the original list or a scalar name."""
+    name = args.loss_type
+    if isinstance(name, (list, tuple)) and len(name) == 1:
+        name = name[0]
+    if not isinstance(name, str) or name not in PAPER_LOSSES:
+        raise ValueError(f"Training loss must be one of {PAPER_LOSSES}; received {name!r}.")
+    weights = getattr(args, "loss_weights", (1.0,))
+    if not isinstance(weights, (list, tuple)) or len(weights) != 1 or weights[0] != 1.0:
+        raise ValueError("The single paper training objective requires loss_weights=[1.0].")
+    if getattr(args, "ignore_first", 0) < 0:
+        raise ValueError("ignore_first must be nonnegative.")
+    return name
+
+
+def _posterior_training_loss(ensembles, truth, args, loss_name, *, ignore_first=None, return_sum=False):
+    """Average one objective over valid posterior time/trajectory pairs."""
+    start = getattr(args, "ignore_first", 0) if ignore_first is None else ignore_first
+    ensembles = ensembles[start:]
+    truth = truth[start:]
+    valid = torch.isfinite(ensembles).all(dim=(2, 3)) & torch.isfinite(truth).all(dim=2)
+    count = int(valid.sum().item())
+    if count == 0:
+        return None, 0
+    total = compute_loss(
+        ens_tensor=ensembles, batch_v=truth, loss_type=loss_name,
+        valid_B_mask=valid, norm_p=1, return_sum=True,
+        dataset=getattr(args, "dataset", None),
+    )
+    return (total if return_sum else total / count), count
+
+
+class _PosteriorLossAccumulator:
+    """Collect a posterior objective stepwise or after the complete trajectory.
+
+    Both modes normalize by the number of valid time/trajectory pairs and
+    leave the single batch backward/optimizer update to the trainer.
+    """
+
+    def __init__(self, args, loss_name):
+        self.args = args
+        self.loss_name = loss_name
+        self.running = bool(getattr(args, "running_loss", False))
+        self.steps = 0
+        self.total = None
+        self.valid_count = 0
+        self.ensembles = []
+        self.truth = []
+
+    def append(self, ensemble, truth):
+        self.steps += 1
+        if not self.running:
+            self.ensembles.append(ensemble)
+            self.truth.append(truth)
+            return
+        if self.steps <= getattr(self.args, "ignore_first", 0):
+            return
+        total, count = _posterior_training_loss(
+            ensemble.unsqueeze(0), truth.unsqueeze(0), self.args, self.loss_name,
+            ignore_first=0, return_sum=True,
+        )
+        if total is not None:
+            self.total = total if self.total is None else self.total + total
+            self.valid_count += count
+
+    def finish(self):
+        if self.running:
+            if self.total is None:
+                return None, 0
+            return self.total / self.valid_count, self.valid_count
+        if not self.ensembles:
+            return None, 0
+        return _posterior_training_loss(
+            torch.stack(self.ensembles), torch.stack(self.truth), self.args, self.loss_name,
+        )
+
+
 def train_model(epoch, loader, model_list, optimizer, scheduler, args, H_info=None):
+    """Train one epoch using a single loss on posterior ensembles.
+
+    Every available analysis step contributes after ``ignore_first``. Ordinary
+    TBPTT detaches the propagated ensemble every ``detach_steps`` steps; the
+    optimizer updates once after each trajectory batch. ``running_loss``
+    selects stepwise loss accumulation; its default is a trajectory loss.
     """
-    Train the model for one epoch with support for pre/post analysis losses.
-    """
-    model, infl_model, local_model, st_model1, st_model2 = model_list
-    m = args.N
+    loss_name = _get_training_loss(args)
     losses = AverageMeter()
     batch_time = AverageMeter()
-
-    pre_losses, post_losses = [], []
-    for lt, lw in zip(args.loss_type, args.loss_weights):
-        if lt.startswith('pre_'):
-            base = lt[4:]
-            pre_losses.append({'name': base, 'weight': lw})
-        else:
-            base = lt[5:] if lt.startswith('post_') else lt
-            post_losses.append({'name': base, 'weight': lw})
-
-    need_pre, need_post = len(pre_losses) > 0, len(post_losses) > 0
-
-    # --- Forward Function Selection ---
     forward_fun = _get_forward_fun(args)
-    
-    if H_info is None: H_fun, H = mystery_operator((args.ori_dim, args.obs_dim), args.device)
-    else: H_fun, H = H_info
+    H_fun, _ = mystery_operator((args.ori_dim, args.obs_dim), args.device) if H_info is None else H_info
     _setup_mixed_precision(args)
-
-    # --- Set Models to Train Mode ---
-    model.train()
-    if hasattr(infl_model, 'train'): infl_model.train()
-    if hasattr(local_model, 'train'): local_model.train()
-    if hasattr(st_model1, 'train'): st_model1.train()
-    if hasattr(st_model2, 'train'): st_model2.train()
-
     all_trainable_params = []
-    for m_ in [model, infl_model, local_model, st_model1, st_model2]:
-        if hasattr(m_, 'parameters') and not isinstance(m_, NaiveNetwork):
-            all_trainable_params.extend(list(filter(lambda p: p.requires_grad, m_.parameters())))
+    for module in model_list:
+        module.train()
+        all_trainable_params.extend(parameter for parameter in module.parameters() if parameter.requires_grad)
 
-    num_batches_all_nan = 0
-    
+    num_empty_batches = 0
     for batch_ind, batch_v_trajectory in enumerate(loader):
         t_start = time.time()
         batch_v_trajectory = batch_v_trajectory.to(device=args.device)
         current_actual_batch_size = batch_v_trajectory.shape[1]
         optimizer.zero_grad()
-        
-        with _autocast_context(args):
-            ens_v_a = batch_v_trajectory[0].unsqueeze(1).repeat(1, m, 1)
-            ens_v_a = ens_v_a + torch.randn_like(ens_v_a, device=args.device) * args.sigma_ens
-            
-            end_ind_t = min(epoch + 1, len(batch_v_trajectory) - 1) if args.loss_warm_up else len(batch_v_trajectory) - 1
-            if end_ind_t <= 0:
-                if (batch_ind + 1) % args.print_batch == 0:
-                    print(f'Training epoch : [{epoch}][{batch_ind + 1}/{len(loader)}]\tSkipped batch due to end_ind_t <=0')
-                batch_time.update(time.time() - t_start)
-                continue
-            
-            accumulated_loss_for_batch_load = 0.0
-            num_valid_loss_contributions = 0
-            running_valid_count_t = torch.zeros((), device=args.device, dtype=torch.long) if args.running_loss else None
-            
-            # Trajectory storage
-            traj_cache = { 'ens_f': [], 'ens_a': [] }
+        average_loss = None
+        valid_count = 0
+        end_ind_t = len(batch_v_trajectory) - 1
 
+        with _autocast_context(args):
+            ens_v_a = batch_v_trajectory[0].unsqueeze(1).repeat(1, args.N, 1)
+            ens_v_a = ens_v_a + torch.randn_like(ens_v_a, device=args.device) * args.sigma_ens
+            objective = _PosteriorLossAccumulator(args, loss_name)
             for i in range(end_ind_t):
-                # --- Forecast Step ---
+                # Keep the forecast/observation RNG order of the experiment code.
                 obs_y = H_fun(batch_v_trajectory[i + 1].unsqueeze(1))
-                obs_y += args.sigma_y * torch.randn_like(obs_y, device=args.device)
-                
+                obs_y = obs_y + args.sigma_y * torch.randn_like(obs_y, device=args.device)
                 ens_v_f = _forecast_ensemble(args, ens_v_a, i, forward_fun)
                 hv = H_fun(ens_v_f)
-
-                # --- Analysis Step ---
                 r_noise = mean0(args.sigma_y * torch.randn_like(hv, device=args.device))
-                curr_v_a, _ = _process_analysis_step(
-                    args, model_list, ens_v_f, hv, obs_y, 
-                    obs_y - hv - r_noise, torch.mean(ens_v_f, dim=1, keepdim=True), torch.mean(hv, dim=1, keepdim=True)
+                ens_v_a, _ = _process_analysis_step(
+                    args, model_list, ens_v_f, hv, obs_y,
+                    obs_y - hv - r_noise,
+                    ens_v_f.mean(dim=1, keepdim=True), hv.mean(dim=1, keepdim=True),
                 )
-
-                if args.running_loss:
-                    if (i + 1) > args.ignore_first:
-                        for mode_cfg, ens_curr in [(pre_losses, ens_v_f), (post_losses, curr_v_a)]:
-                            if not mode_cfg: continue
-                            ens_ts = ens_curr.unsqueeze(0)
-                            mask = ~torch.isnan(ens_ts).any(dim=(0, 2, 3)).squeeze(0)
-                            if mask.any():
-                                step_loss_sum = sum(l['weight'] * compute_loss(
-                                    ens_tensor=ens_ts, batch_v=batch_v_trajectory[i+1].unsqueeze(0),
-                                    loss_type=l['name'], ignore_first=0, end_ind=None,
-                                    valid_B_mask=mask.unsqueeze(0), norm_p=args.es_p, 
-                                    return_sum=True
-                                ) for l in mode_cfg)
-                                accumulated_loss_for_batch_load += step_loss_sum
-                                running_valid_count_t += torch.sum(mask)
-                else:
-                    if need_pre: traj_cache['ens_f'].append(ens_v_f)
-                    if need_post: traj_cache['ens_a'].append(curr_v_a)
-
-                ens_v_a = curr_v_a
-                if epoch <= args.detach_training_epoch and args.detach_steps > 0 and (i + 1) % args.detach_steps == 0:
+                objective.append(ens_v_a, batch_v_trajectory[i + 1])
+                if args.detach_steps > 0 and (i + 1) % args.detach_steps == 0 and (i + 1) < end_ind_t:
                     ens_v_a = ens_v_a.detach()
 
-            # --- Trajectory Backprop ---
-            if not args.running_loss and len(traj_cache['ens_f'] if need_pre else traj_cache['ens_a']) > args.ignore_first:
-                batch_v = batch_v_trajectory[1:end_ind_t + 1][args.ignore_first:]
+            average_loss, valid_count = objective.finish()
 
-                for mode_cfg, key in [(pre_losses, 'ens_f'), (post_losses, 'ens_a')]:
-                    if not mode_cfg: continue
-                    ens_ts = torch.stack(traj_cache[key], dim=0)[args.ignore_first:]
-                    mask = ~torch.isnan(ens_ts).any(dim=(2, 3))
-                    if mask.any():
-                        t_loss = sum(l['weight'] * compute_loss(ens_tensor=ens_ts, batch_v=batch_v, loss_type=l['name'], ignore_first=0, end_ind=None, valid_B_mask=mask, norm_p=args.es_p, return_sum=True) for l in mode_cfg)
-                        accumulated_loss_for_batch_load += t_loss
-                        num_v = torch.sum(mask).item()
-                        num_valid_loss_contributions += num_v
-                        losses.update(t_loss.item() / num_v, num_v)
-            elif args.running_loss:
-                num_valid_loss_contributions = int(running_valid_count_t.item())
-                if num_valid_loss_contributions > 0:
-                    running_avg_loss = (
-                        accumulated_loss_for_batch_load / running_valid_count_t.to(accumulated_loss_for_batch_load.dtype)
-                    ).detach()
-                    losses.update(running_avg_loss.item(), num_valid_loss_contributions)
-
-        if num_valid_loss_contributions > 0:
-            _backward_and_step(
-                accumulated_loss_for_batch_load / num_valid_loss_contributions,
-                optimizer,
-                all_trainable_params,
-                args
-            )
-        else: num_batches_all_nan += 1
+        if average_loss is not None:
+            losses.update(average_loss.detach().item(), valid_count)
+            _backward_and_step(average_loss, optimizer, all_trainable_params, args)
+        else:
+            num_empty_batches += 1
 
         batch_time.update(time.time() - t_start)
         total_possible = current_actual_batch_size * max(0, end_ind_t - args.ignore_first)
-        no_nan_perc = (num_valid_loss_contributions / total_possible * 100) if total_possible > 0 else 100.0
-
+        valid_percent = valid_count / total_possible * 100 if total_possible > 0 else 100.0
         if (batch_ind + 1) % args.print_batch == 0:
             print(f'Training epoch : [{epoch}][{batch_ind + 1}/{len(loader)}]\t'
                   f'Batch time {batch_time.val:.3f} (Avg: {batch_time.avg:.3f})\t'
                   f'Loss {losses.val:.3f} (Avg: {losses.avg:.3f})\t'
-                  f'LR: {optimizer.param_groups[0]["lr"]:.2e}\tNo NAN %: {no_nan_perc:.2f}%')
+                  f'LR: {optimizer.param_groups[0]["lr"]:.2e}\tValid %: {valid_percent:.2f}%')
 
-    if num_batches_all_nan == len(loader) and len(loader) > 0:
-        print(f"Warning: All batches in epoch {epoch} resulted in NaN.")
+    if num_empty_batches == len(loader) and len(loader) > 0:
+        print(f"Warning: all batches in epoch {epoch} have no valid posterior loss samples.")
     scheduler.step()
     return losses.avg if losses.count > 0 else float('nan')
+
 
 def generate_and_cache_pf_results(
     loader,
@@ -2596,7 +2718,7 @@ def generate_and_cache_pf_results(
 ):
     """
     Runs a particle filter, saves results (means, covariances) to a cache file,
-    and computes performance metrics (RMSE, optional ES1).
+    and computes performance metrics (RMSE, VS, optional ES1).
 
     NEW IN THIS VERSION:
     - Records BOTH prior (forecast) and posterior (analysis) ensemble statistics in the cache:
@@ -2604,7 +2726,7 @@ def generate_and_cache_pf_results(
     - Saves timestep-0 initialization figures before the first forecast/update.
     - For 3D PF datasets, saves combined prior/posterior projection plots
       (adaptive + fixed ranges, including a fixed-range 3D scatter).
-    - For the ring dataset ('doubling1d'), it also saves no-history counterparts.
+    - For ring datasets ('doubling1d', 'complex2d'), it also saves no-history counterparts.
 
     If calculate_es1 is False, ES1 keys are omitted from the output.
 
@@ -2612,7 +2734,7 @@ def generate_and_cache_pf_results(
         loader (torch.utils.data.DataLoader): DataLoader providing dataset batches (shape: T x B x D).
         args (argparse.Namespace): Script arguments (expects fields used below).
         H_info (tuple): (H_fun, H) observation operator function and matrix; if None, uses mystery_operator.
-        check_disk (bool): If True, checks cache file existence and returns NaNs (metrics) if present.
+        check_disk (bool): If True, skips an existing cache only if its weight version is current.
         calculate_es1 (bool): If True, calculates ES1 and RES1 metrics.
         save_figure (bool): If True, saves prior/posterior figures at selected steps.
 
@@ -2623,6 +2745,8 @@ def generate_and_cache_pf_results(
     # --- Model and Observation Initialization ---
     forward_fun = _get_forward_fun(args)
     test_noise_gen = get_test_noise_generator(args)
+    test_init_plan = _make_test_initialization_plan(args, args.device)
+    print(f"Test initialization: {describe_test_initialization(args)}")
 
     if H_info is None:
         H_fun, H = mystery_operator((args.ori_dim, args.obs_dim), args.device)
@@ -2640,7 +2764,9 @@ def generate_and_cache_pf_results(
     user_suffix = str(getattr(args, "suffix", "") or "").strip()
     if user_suffix and not user_suffix.startswith("_"):
         user_suffix = f"_{user_suffix}"
-    pf_vis_folder = f"save/{args.dataset}_pf_vis{obs_suffix}{user_suffix}"
+    init_tag = get_test_initialization_tag(args)
+    init_vis_suffix = f"_{init_tag}" if init_tag else ""
+    pf_vis_folder = f"save/{args.dataset}_pf_vis{obs_suffix}{init_vis_suffix}{user_suffix}"
     if obs_suffix:
         print(
             f"[PF cache naming] dataset={args.dataset}, obs_fn={_resolve_obs_fn_for_pf_paths(args)}, "
@@ -2648,29 +2774,32 @@ def generate_and_cache_pf_results(
         )
 
     # --- Check for Existing Cache ---
+    cache_is_current = False
     if check_disk and os.path.exists(cache_filepath):
+        existing = torch.load(cache_filepath, map_location="cpu", weights_only=True, mmap=True)
+        cache_is_current = isinstance(existing, list) and bool(existing) and all(
+            isinstance(entry, dict) and entry.get('pf_weight_version') == PF_WEIGHT_VERSION
+            for entry in existing
+        )
+        del existing
+        if not cache_is_current:
+            print(f"Regenerating PF cache with outdated weights: {cache_filepath}")
+    if cache_is_current:
         print(f"Particle filter results already exist at: {cache_filepath}")
-        metrics_keys = ['mean_rmse', 'std_rmse', 'mean_rrmse', 'std_rrmse']
+        metrics_keys = ['mean_rmse', 'std_rmse', 'mean_rrmse', 'std_rrmse', 'mean_vs', 'std_vs']
         if calculate_es1:
             metrics_keys.extend(['mean_es1', 'std_es1', 'mean_res1', 'std_res1'])
         return {key: float('nan') for key in metrics_keys}
 
     print(f"Generating particle filter results and saving to: {cache_filepath}")
     all_pf_results_to_cache = []
-    pf_non_gaussian_records = []
-    distance_dir = pf_vis_folder
-    distance_prefix = (
-        f"{distance_dir}/sigma_y{args.sigma_y}_batch{batch_size}_len{traj_len}_pfN{args.pf_N}_{args.seed}"
-        "_non_gaussian_distance"
-    )
-    detailed_pt = f"{distance_prefix}_detail.pt"
-    detailed_csv = f"{distance_prefix}_detail.csv"
-    summary_csv = f"{distance_prefix}_per_step_mean.csv"
+
 
     # --- Initialize Metric Dictionaries ---
     all_pf_metrics = {
         'rmse': torch.empty(0, device=args.device),
         'rrmse': torch.empty(0, device=args.device),
+        'vs': torch.empty(0, device=args.device),
     }
     if calculate_es1:
         all_pf_metrics['es1'] = torch.empty(0, device=args.device)
@@ -2707,12 +2836,6 @@ def generate_and_cache_pf_results(
         mean_vals = ens32.mean(dim=1, keepdim=True)
         # PCA summaries are stored in centered coordinates relative to the PF mean.
         centered = ens32 - mean_vals
-        std_vals = ens32.std(dim=1, unbiased=False)
-        std_safe = torch.clamp(std_vals, min=1e-8)
-        m3 = torch.mean(centered ** 3, dim=1)
-        m4 = torch.mean(centered ** 4, dim=1)
-        skewness = m3 / (std_safe ** 3)
-        kurtosis_excess = m4 / (std_safe ** 4) - 3.0
 
         cov = torch.bmm(centered.transpose(1, 2), centered) / max(1, Np - 1)  # [B, D, D]
         eigvals, eigvecs = torch.linalg.eigh(cov.to(torch.float32))  # ascending
@@ -2756,8 +2879,6 @@ def generate_and_cache_pf_results(
             "range_q01_q99": q01_q99,
             "minmax": minmax,
             "range_int": range_int,
-            "skewness": skewness,
-            "kurtosis_excess": kurtosis_excess,
             "pca_eigvals": eigvals_desc,
             "pca_quantiles": pca_quantiles,
             "pca_range_q01_q99": pca_range_q01_q99,
@@ -2768,14 +2889,10 @@ def generate_and_cache_pf_results(
     # Controlled by args.test_plot_index (default [0], also supports "adaptive" and lists like [0,1]).
     can_plot_3d = int(getattr(args, 'ori_dim', 0)) >= 3
     can_plot_ring = int(getattr(args, 'ori_dim', 0)) in [1, 2]
-    track_pf_non_gaussian = (
-        str(getattr(args, "dataset", "")).lower() == "lorenz63"
-        and bool(getattr(args, "pf_swd", False))
-    )
     plot_mode, requested_global_indices = _normalize_global_plot_indices(args)
     unresolved_global_indices = set(requested_global_indices)
     batch_start_index = 0
-    pf_ring_cdf_datasets = {"doubling1d"}
+    pf_ring_cdf_datasets = {"doubling1d", "complex2d"}
     pf_plot_ring_cdf = getattr(args, "dataset", None) in pf_ring_cdf_datasets
     pf_plot_ring_dual_history = getattr(args, "dataset", None) in pf_ring_cdf_datasets
     if save_figure and can_plot_ring:
@@ -2806,8 +2923,17 @@ def generate_and_cache_pf_results(
                     unresolved_global_indices.discard(batch_start_index + lidx)
 
             # --- Particle Filter Initialization ---
-            pf_ens_v_a = batch_v[0].unsqueeze(1).repeat(1, args.pf_N, 1)  # (B, Np, D)
-            pf_ens_v_a += torch.randn_like(pf_ens_v_a, device=args.device) * args.sigma_ens
+            pf_ens_v_a, batch_init_info = _sample_test_initial_ensemble(
+                v0=batch_v[0],
+                ensemble_size=args.pf_N,
+                args=args,
+                initialization_plan=test_init_plan,
+                trajectory_start_index=batch_start_index,
+                return_info=True,
+            )
+            if args.dataset == "complex2d":
+                pf_ens_v_a = project_to_unit_circle(pf_ens_v_a)
+
             if save_figure and (can_plot_3d or can_plot_ring):
                 save_folder = pf_vis_folder
                 os.makedirs(save_folder, exist_ok=True)
@@ -2835,8 +2961,6 @@ def generate_and_cache_pf_results(
             batch_prior_q01_q99_to_cache, batch_post_q01_q99_to_cache = [], []
             batch_prior_minmax_to_cache, batch_post_minmax_to_cache = [], []
             batch_prior_range_int_to_cache, batch_post_range_int_to_cache = [], []
-            batch_prior_skew_to_cache, batch_post_skew_to_cache = [], []
-            batch_prior_kurt_to_cache, batch_post_kurt_to_cache = [], []
             batch_prior_pca_eigvals_to_cache, batch_post_pca_eigvals_to_cache = [], []
             batch_prior_pca_quantiles_to_cache, batch_post_pca_quantiles_to_cache = [], []
             batch_prior_pca_range_q01_q99_to_cache, batch_post_pca_range_q01_q99_to_cache = [], []
@@ -2844,18 +2968,57 @@ def generate_and_cache_pf_results(
             batch_post_ess_to_cache = []
             batch_post_weight_entropy_to_cache = []
             batch_post_weight_abundance_to_cache = []
+            batch_post_subsamples_to_cache = None
+            batch_post_subsample_generator = None
+            if int(args.pf_N) > PF_POST_SUBSAMPLE_PARTICLE_THRESHOLD:
+                # Keep the long-lived subsample cache on CPU. Preallocating the
+                # final layout avoids a second full-sized allocation from
+                # stacking hundreds of per-step tensors at the end.
+                batch_post_subsamples_to_cache = torch.empty(
+                    (
+                        len(batch_v) - 1,
+                        batch_v.shape[1],
+                        PF_POST_SUBSAMPLE_NUM_GROUPS,
+                        PF_POST_SUBSAMPLE_GROUP_SIZE,
+                        pf_ens_v_a.shape[-1],
+                    ),
+                    dtype=pf_ens_v_a.dtype,
+                    device="cpu",
+                )
+                # Use a dedicated per-batch stream so diagnostic subsampling
+                # cannot change later PF forecast/resampling draws.
+                batch_post_subsample_generator = torch.Generator(
+                    device=pf_ens_v_a.device
+                )
+                subsample_seed = (
+                    _safe_int_seed(getattr(args, "seed", None), default=0)
+                    + 1_000_003 * (batch_ind + 1)
+                    + 7_919
+                ) % ((1 << 63) - 1)
+                batch_post_subsample_generator.manual_seed(subsample_seed)
 
             batch_rmse_steps = []
+            batch_vs_steps = []
             if calculate_es1:
                 batch_es1_steps = []
 
             # --- Metrics at t=0 (posterior at initialization) ---
             true_state_t0 = batch_v[0]  # (B, D)
-            rmse_t0 = torch.sqrt(torch.mean((pf_ens_v_a.mean(dim=1) - true_state_t0) ** 2, dim=1))
+            metric_particles, metric_truth = _prepare_test_metric_geometry(
+                pf_ens_v_a, true_state_t0, dataset=args.dataset,
+            )
+            rmse_t0 = torch.sqrt(torch.mean((metric_particles.mean(dim=1) - metric_truth) ** 2, dim=1))
             batch_rmse_steps.append(rmse_t0)
+            batch_vs_steps.append(
+                compute_variogram_score(
+                    metric_particles.unsqueeze(0),
+                    metric_truth.unsqueeze(0),
+                    p=getattr(args, "vs_p", 1.0),
+                ).squeeze(0)
+            )
             if calculate_es1:
-                es1_t0 = compute_es(pf_ens_v_a.unsqueeze(0), true_state_t0.unsqueeze(0), norm_p=1)
-                batch_es1_steps.append(es1_t0)
+                es1_t0 = compute_es(pf_ens_v_a.unsqueeze(0), true_state_t0.unsqueeze(0), norm_p=1, geometry="circle" if getattr(args, "dataset", None) == "doubling1d" else None)
+                batch_es1_steps.append(es1_t0.squeeze(0))
 
             # --- Generate Observations y_t ---
             obs_y_list = []
@@ -2880,8 +3043,6 @@ def generate_and_cache_pf_results(
                 batch_prior_q01_q99_to_cache.append(prior_summary["range_q01_q99"])
                 batch_prior_minmax_to_cache.append(prior_summary["minmax"])
                 batch_prior_range_int_to_cache.append(prior_summary["range_int"])
-                batch_prior_skew_to_cache.append(prior_summary["skewness"])
-                batch_prior_kurt_to_cache.append(prior_summary["kurtosis_excess"])
                 batch_prior_pca_eigvals_to_cache.append(prior_summary["pca_eigvals"])
                 batch_prior_pca_quantiles_to_cache.append(prior_summary["pca_quantiles"])
                 batch_prior_pca_range_q01_q99_to_cache.append(prior_summary["pca_range_q01_q99"])
@@ -2914,8 +3075,6 @@ def generate_and_cache_pf_results(
                 batch_post_q01_q99_to_cache.append(post_summary["range_q01_q99"])
                 batch_post_minmax_to_cache.append(post_summary["minmax"])
                 batch_post_range_int_to_cache.append(post_summary["range_int"])
-                batch_post_skew_to_cache.append(post_summary["skewness"])
-                batch_post_kurt_to_cache.append(post_summary["kurtosis_excess"])
                 batch_post_pca_eigvals_to_cache.append(post_summary["pca_eigvals"])
                 batch_post_pca_quantiles_to_cache.append(post_summary["pca_quantiles"])
                 batch_post_pca_range_q01_q99_to_cache.append(post_summary["pca_range_q01_q99"])
@@ -2923,13 +3082,31 @@ def generate_and_cache_pf_results(
                 batch_post_ess_to_cache.append(pf_diag["ess"])
                 batch_post_weight_entropy_to_cache.append(pf_diag["weight_entropy"])
                 batch_post_weight_abundance_to_cache.append(pf_diag["weight_abundance"])
+                if batch_post_subsamples_to_cache is not None:
+                    post_subsamples_step = _sample_pf_posterior_subsamples(
+                        pf_ens_v_a,
+                        generator=batch_post_subsample_generator,
+                    )
+                    batch_post_subsamples_to_cache[i].copy_(
+                        post_subsamples_step.detach().cpu()
+                    )
 
                 # Metrics at t=i+1 using POSTERIOR mean
-                rmse_ti = torch.sqrt(torch.mean((post_mean - true_state_ti1) ** 2, dim=1))
+                metric_particles, metric_truth = _prepare_test_metric_geometry(
+                    pf_ens_v_a, true_state_ti1, dataset=args.dataset,
+                )
+                rmse_ti = torch.sqrt(torch.mean((metric_particles.mean(dim=1) - metric_truth) ** 2, dim=1))
                 batch_rmse_steps.append(rmse_ti)
+                batch_vs_steps.append(
+                    compute_variogram_score(
+                        metric_particles.unsqueeze(0),
+                        metric_truth.unsqueeze(0),
+                        p=getattr(args, "vs_p", 1.0),
+                    ).squeeze(0)
+                )
                 if calculate_es1:
-                    es1_ti = compute_es(pf_ens_v_a.unsqueeze(0), true_state_ti1.unsqueeze(0), norm_p=1)
-                    batch_es1_steps.append(es1_ti)
+                    es1_ti = compute_es(pf_ens_v_a.unsqueeze(0), true_state_ti1.unsqueeze(0), norm_p=1, geometry="circle" if getattr(args, "dataset", None) == "doubling1d" else None)
+                    batch_es1_steps.append(es1_ti.squeeze(0))
 
                 # -------- Visualization (PRIOR + POSTERIOR), both include observation --------
                 if save_figure and (can_plot_3d or can_plot_ring):
@@ -2955,14 +3132,12 @@ def generate_and_cache_pf_results(
 
                             # Prior + posterior in one set of projection plots.
                             prefix_pair = f"{base_prefix}_g{gidx}"
-                            swd_records = plot_and_test_point_clouds(
+                            plot_and_test_point_clouds(
                                 args,
                                 prior_tensor=prior_cloud_for_plot,
                                 posterior_tensor=posterior_cloud_for_plot,
                                 num_samples_plot=1000000,
                                 prefix=prefix_pair,
-                                num_swd_reference_samples=getattr(args, "pf_plot_swd_samples", 1000000),
-                                num_swd_directions=getattr(args, "pf_plot_swd_directions", 50),
                                 plot_indices=[0],
                                 history_traj=hist_traj,
                                 true_state=true_state_ti1[bidx].detach().cpu(),
@@ -2977,24 +3152,6 @@ def generate_and_cache_pf_results(
                                 prior_pca_quantiles=prior_summary["pca_quantiles"][bidx].detach().cpu(),
                                 post_pca_quantiles=post_summary["pca_quantiles"][bidx].detach().cpu(),
                             )
-                            if track_pf_non_gaussian:
-                                for record in swd_records:
-                                    pf_non_gaussian_records.append(
-                                        {
-                                            "batch_index": int(batch_ind),
-                                            "global_index": int(gidx),
-                                            "local_index": int(bidx),
-                                            "step": int(i + 1),
-                                            "prefix": str(prefix_pair),
-                                            "cloud_index": int(record.get("cloud_index", 0)),
-                                            "prior_swd_ratio": float(record.get("prior_swd_ratio", float("nan"))),
-                                            "prior_swd_data": float(record.get("prior_swd_data", float("nan"))),
-                                            "prior_swd_baseline": float(record.get("prior_swd_baseline", float("nan"))),
-                                            "post_swd_ratio": float(record.get("post_swd_ratio", float("nan"))),
-                                            "post_swd_data": float(record.get("post_swd_data", float("nan"))),
-                                            "post_swd_baseline": float(record.get("post_swd_baseline", float("nan"))),
-                                        }
-                                    )
                         elif can_plot_ring:
                             # Use full state for ring mapping (1D/2D).
                             prior_cloud_for_plot     = pf_ens_v_f[bidx:bidx+1, :, :].detach().cpu()
@@ -3064,18 +3221,24 @@ def generate_and_cache_pf_results(
                                     legend_in_figure=getattr(args, "legend_in_figure", False),
                                 )
 
-                    # Periodically checkpoint the accumulated SWD list every 100 steps.
-                    if track_pf_non_gaussian and len(pf_non_gaussian_records) > 0 and ((i + 1) % 100 == 0):
-                        os.makedirs(distance_dir, exist_ok=True)
-                        torch.save(pf_non_gaussian_records, detailed_pt)
-                        print(
-                            "[PF non-Gaussian] Periodic list checkpoint: "
-                            f"step={i + 1}, records={len(pf_non_gaussian_records)}, file={detailed_pt}"
-                        )
 
             # --- Aggregate and Cache Batch Results ---
-            is_ring_dataset = str(getattr(args, "dataset", "")).lower() == "doubling1d"
-            all_pf_results_to_cache.append({
+            is_ring_dataset = str(getattr(args, "dataset", "")).lower() in {"doubling1d", "complex2d"}
+            batch_cache_entry = {
+                'pf_weight_version': PF_WEIGHT_VERSION,
+                'test_initialization_config': get_test_initialization_config(args),
+                'test_initialization_mean': batch_init_info['mean'].detach().cpu(),
+                'test_initialization_std': batch_init_info['std'].detach().cpu(),
+                'test_initialization_offset': (
+                    None
+                    if batch_init_info['offset'] is None
+                    else batch_init_info['offset'].detach().cpu()
+                ),
+                'test_initialization_std_multiplier': (
+                    None
+                    if batch_init_info['std_multiplier'] is None
+                    else batch_init_info['std_multiplier'].detach().cpu()
+                ),
                 'prior_means': torch.stack(batch_prior_means_to_cache),  # (T-1, B, D)
                 'prior_covs':  torch.stack(batch_prior_covs_to_cache),   # (T-1, B, D, D)
                 'post_means':  torch.stack(batch_post_means_to_cache),   # (T-1, B, D)
@@ -3089,10 +3252,6 @@ def generate_and_cache_pf_results(
                 'post_minmax': torch.stack(batch_post_minmax_to_cache),           # (T-1, B, D, 2)
                 'prior_range_int': torch.stack(batch_prior_range_int_to_cache),   # (T-1, B, D, 2) int32
                 'post_range_int': torch.stack(batch_post_range_int_to_cache),     # (T-1, B, D, 2) int32
-                'prior_skewness': torch.stack(batch_prior_skew_to_cache),         # (T-1, B, D)
-                'post_skewness': torch.stack(batch_post_skew_to_cache),           # (T-1, B, D)
-                'prior_kurtosis_excess': torch.stack(batch_prior_kurt_to_cache),  # (T-1, B, D)
-                'post_kurtosis_excess': torch.stack(batch_post_kurt_to_cache),    # (T-1, B, D)
                 'prior_pca_eigvals': torch.stack(batch_prior_pca_eigvals_to_cache), # (T-1, B, D)
                 'post_pca_eigvals': torch.stack(batch_post_pca_eigvals_to_cache),   # (T-1, B, D)
                 'prior_pca_quantiles': torch.stack(batch_prior_pca_quantiles_to_cache), # (T-1, B, 3, K)
@@ -3104,16 +3263,25 @@ def generate_and_cache_pf_results(
                 'post_ess': torch.stack(batch_post_ess_to_cache),                 # (T-1, B)
                 'post_weight_entropy': torch.stack(batch_post_weight_entropy_to_cache), # (T-1, B)
                 'post_weight_abundance': torch.stack(batch_post_weight_abundance_to_cache), # (T-1, B)
-            })
+            }
+            if batch_post_subsamples_to_cache is not None:
+                # Shape: (T-1, B, 4, 1000, D), stored on CPU.
+                batch_cache_entry['post_subsamples'] = batch_post_subsamples_to_cache
+            all_pf_results_to_cache.append(batch_cache_entry)
 
             # --- Calculate and Aggregate Average Metrics for the Batch (posterior-based) ---
             rmse_val = torch.mean(torch.stack(batch_rmse_steps), dim=0)                 # (B,)
-            rms_val  = torch.mean(torch.sqrt(torch.mean((batch_v) ** 2, dim=2)), dim=0) # (B,)
+            metric_truth = unit_circle_embedding(batch_v) if args.dataset == "doubling1d" else batch_v
+            rms_val = torch.mean(torch.sqrt(torch.mean(metric_truth ** 2, dim=2)), dim=0)
             all_pf_metrics['rmse']  = torch.cat((all_pf_metrics['rmse'],  rmse_val))
             all_pf_metrics['rrmse'] = torch.cat((all_pf_metrics['rrmse'], rmse_val / rms_val))
+            vs_val = torch.mean(torch.stack(batch_vs_steps), dim=0)
+            all_pf_metrics['vs'] = torch.cat((all_pf_metrics['vs'], vs_val))
             if calculate_es1:
                 es1_val  = torch.mean(torch.stack(batch_es1_steps), dim=0)            # (B,)
-                res1_val = es1_val / torch.mean(torch.norm(batch_v, p=2, dim=2), dim=0)
+                res1_val = es1_val / _energy_score_reference_norm(
+                    batch_v, dataset=getattr(args, "dataset", None),
+                ).mean(dim=0)
                 all_pf_metrics['es1']  = torch.cat((all_pf_metrics['es1'],  es1_val))
                 all_pf_metrics['res1'] = torch.cat((all_pf_metrics['res1'], res1_val))
 
@@ -3132,72 +3300,6 @@ def generate_and_cache_pf_results(
     os.makedirs(cache_dir, exist_ok=True)
     torch.save(all_pf_results_to_cache, cache_filepath)
 
-    if len(pf_non_gaussian_records) > 0:
-        os.makedirs(distance_dir, exist_ok=True)
-
-        torch.save(pf_non_gaussian_records, detailed_pt)
-        csv_fields = [
-            "batch_index", "global_index", "local_index", "step", "prefix", "cloud_index",
-            "prior_swd_ratio", "prior_swd_data", "prior_swd_baseline",
-            "post_swd_ratio", "post_swd_data", "post_swd_baseline",
-        ]
-        with open(detailed_csv, "w", newline="") as f_csv:
-            writer = csv.DictWriter(f_csv, fieldnames=csv_fields)
-            writer.writeheader()
-            for row in pf_non_gaussian_records:
-                writer.writerow(row)
-
-        step_groups: Dict[int, Dict[str, List[float]]] = {}
-        for row in pf_non_gaussian_records:
-            step = int(row["step"])
-            if step not in step_groups:
-                step_groups[step] = {
-                    "prior_swd_ratio": [],
-                    "prior_swd_data": [],
-                    "prior_swd_baseline": [],
-                    "post_swd_ratio": [],
-                    "post_swd_data": [],
-                    "post_swd_baseline": [],
-                }
-            for key in step_groups[step].keys():
-                val = float(row.get(key, float("nan")))
-                if np.isfinite(val):
-                    step_groups[step][key].append(val)
-
-        with open(summary_csv, "w", newline="") as f_summary:
-            writer = csv.DictWriter(
-                f_summary,
-                fieldnames=[
-                    "step",
-                    "prior_swd_ratio_mean",
-                    "prior_swd_data_mean",
-                    "prior_swd_baseline_mean",
-                    "post_swd_ratio_mean",
-                    "post_swd_data_mean",
-                    "post_swd_baseline_mean",
-                    "num_records",
-                ],
-            )
-            writer.writeheader()
-            for step in sorted(step_groups.keys()):
-                group = step_groups[step]
-                writer.writerow(
-                    {
-                        "step": int(step),
-                        "prior_swd_ratio_mean": float(np.mean(group["prior_swd_ratio"])) if len(group["prior_swd_ratio"]) > 0 else float("nan"),
-                        "prior_swd_data_mean": float(np.mean(group["prior_swd_data"])) if len(group["prior_swd_data"]) > 0 else float("nan"),
-                        "prior_swd_baseline_mean": float(np.mean(group["prior_swd_baseline"])) if len(group["prior_swd_baseline"]) > 0 else float("nan"),
-                        "post_swd_ratio_mean": float(np.mean(group["post_swd_ratio"])) if len(group["post_swd_ratio"]) > 0 else float("nan"),
-                        "post_swd_data_mean": float(np.mean(group["post_swd_data"])) if len(group["post_swd_data"]) > 0 else float("nan"),
-                        "post_swd_baseline_mean": float(np.mean(group["post_swd_baseline"])) if len(group["post_swd_baseline"]) > 0 else float("nan"),
-                        "num_records": int(len(group["post_swd_ratio"])),
-                    }
-                )
-
-        print(
-            "[PF non-Gaussian] Saved SWD distance records: "
-            f"{detailed_pt}, {detailed_csv}, {summary_csv}"
-        )
 
     # --- Final Metrics Calculation (posterior-based) ---
     if all_pf_metrics['rrmse'].numel() == 0:
@@ -3216,6 +3318,9 @@ def generate_and_cache_pf_results(
         'mean_rmse':  mean_rmse,
         'std_rmse':   std_rmse,
     }
+    final_metrics['mean_vs'], final_metrics['std_vs'] = get_mean_std(
+        all_pf_metrics['vs'][valid_B_mask]
+    )
 
     if calculate_es1:
         mean_es1,  std_es1  = get_mean_std(all_pf_metrics['es1'][valid_B_mask])
@@ -3251,7 +3356,9 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
     model, infl_model, local_model, st_model1, st_model2 = model_list
     m = args.N
     test_noise_gen = get_test_noise_generator(args)
-    
+    test_init_plan = _make_test_initialization_plan(args, args.device)
+    print(f"Test initialization: {describe_test_initialization(args)}")
+
     # Select forward function
     forward_fun = _get_forward_fun(args)
 
@@ -3260,7 +3367,7 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
         H_fun, H = mystery_operator((args.ori_dim, args.obs_dim), args.device)
     else:
         H_fun, H = H_info
-    
+
     model.eval()
     if hasattr(infl_model, 'eval'): infl_model.eval()
     if hasattr(local_model, 'eval'): local_model.eval()
@@ -3273,22 +3380,31 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
             fig_name=fig_name,
             default_fig_name='example_fig',
         )
-    
+
     # Optional PF cache
     cached_pf_data = None
+    pf_energy_distance_groups: Tuple[int, ...] = ()
+    pf_energy_distance_enabled = False
     if args.pf_verification:
         cached_pf_data = _load_cached_pf_avg_results(loader=loader, args=args)
-    use_running_metrics = bool(getattr(args, "running_loss", True))
+        pf_energy_distance_groups = _resolve_pf_energy_distance_groups(cached_pf_data, args)
+        pf_energy_distance_enabled = len(pf_energy_distance_groups) > 0
+        if pf_energy_distance_enabled:
+            print(
+                "PF subsample energy-distance verification enabled "
+                f"(saved group indices {list(pf_energy_distance_groups)}, 0=first)."
+            )
+    use_running_metrics = bool(getattr(args, "streaming_metrics", False))
+    metric_dataset = str(getattr(args, "dataset", "") or "").lower()
+    metric_geometry = "circle" if metric_dataset == "doubling1d" else "euclidean"
 
     # Aggregated results
     all_results = {
         'rmse': torch.empty(0, device=args.device),
         'rrmse': torch.empty(0, device=args.device),
         'rrmse_step': None,
-        'rmv': torch.empty(0, device=args.device),
-        'spread_error_ratio': torch.empty(0, device=args.device),
-        'spread_error_ratio_minus_1': torch.empty(0, device=args.device),
         'es1': torch.empty(0, device=args.device),
+        'vs': torch.empty(0, device=args.device),
         'res1': torch.empty(0, device=args.device),
         'res1_step': None,
         'pf_sed': torch.empty(0, device=args.device),
@@ -3301,6 +3417,9 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
         'rcov_diff': torch.empty(0, device=args.device),
         'pf_rmse': torch.empty(0, device=args.device),
         'pf_rrmse': torch.empty(0, device=args.device),
+        'pf_energy_distance': torch.empty(
+            (0, len(pf_energy_distance_groups)), device=args.device
+        ),
     }
     loc_tensor_all_batches = None
 
@@ -3312,46 +3431,52 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
     batch_start_index = 0
     pf_style_projection_enabled = bool(
         args.pf_verification
-        and str(getattr(args, "dataset", "")).lower() != "doubling1d"
+        and str(getattr(args, "dataset", "")).lower() not in {"doubling1d", "complex2d"}
         and int(getattr(args, "ori_dim", 0)) >= 3
     )
     plot_prior_enabled = bool(
         plot_figures and (
-            args.dataset in {"lorenz63", "doubling1d"} or pf_style_projection_enabled
+            args.dataset in {"lorenz63", "doubling1d", "complex2d"} or pf_style_projection_enabled
         )
     )
 
-    # Rank-hist configuration: fixed projection directions for the whole test run.
-    rank_num_projections = max(1, int(getattr(args, "rank_num_projections", 8)))
+    # Rank-hist configuration: component-wise ranks over state dimensions.
+    rank_state_dim = int(args.ori_dim)
     rank_seed_default = _safe_int_seed(getattr(args, "seed", None), default=0)
     rank_projection_seed = _safe_int_seed(
         getattr(args, "rank_projection_seed", None),
         default=rank_seed_default,
     )
     rank_tie_break = str(getattr(args, "rank_tie_break", "random")).lower()
-    rank_projection_dirs = sample_projection_directions(
-        state_dim=int(args.ori_dim),
-        num_projections=rank_num_projections,
-        device=args.device,
-        dtype=torch.float32,
-        seed=rank_projection_seed,
-    )
-    rank_counts_total = torch.zeros(int(args.N) + 1, dtype=torch.int64)
-    rank_counts_by_projection_total = torch.zeros(rank_num_projections, int(args.N) + 1, dtype=torch.int64)
-    rank_projection_sample_counts_total = torch.zeros(rank_num_projections, dtype=torch.int64)
-    rank_total_samples = 0
+    rank_counts_total = torch.zeros((rank_state_dim, int(args.N) + 1), dtype=torch.int64)
+    rank_sample_counts_total_by_dim = torch.zeros(rank_state_dim, dtype=torch.int64)
+    rank_counts_by_traj_dim_batches: List[torch.Tensor] = []
+    rank_sample_counts_by_traj_dim_batches: List[torch.Tensor] = []
 
     with torch.no_grad():
         for batch_ind, batch_v in enumerate(loader):
             batch_v = batch_v.to(device=args.device)  # [T, B, d]
             B = batch_v.shape[1]
+            rank_counts_batch_by_traj_dim = torch.zeros(
+                (B, rank_state_dim, int(args.N) + 1),
+                dtype=torch.int64,
+            )
+            rank_sample_counts_batch_by_traj_dim = torch.zeros(
+                (B, rank_state_dim),
+                dtype=torch.int64,
+            )
 
             # ---- Active mask per-trajectory (B,) ----
             active_mask = torch.ones(B, dtype=torch.bool, device=args.device)
 
             # Initialize ensemble analysis at t0: [B, N, d]
-            ens_v_a = batch_v[0].unsqueeze(1).repeat(1, m, 1)
-            ens_v_a += torch.randn_like(ens_v_a, device=args.device) * args.sigma_ens
+            ens_v_a = _sample_test_initial_ensemble(
+                v0=batch_v[0],
+                ensemble_size=m,
+                args=args,
+                initialization_plan=test_init_plan,
+                trajectory_start_index=batch_start_index,
+            )
 
             # Deactivate any trajectories that already contain NaNs after initialization
             init_nan = torch.isnan(ens_v_a).any(dim=(1, 2))
@@ -3360,6 +3485,7 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                 ens_v_a[~active_mask] = torch.nan  # keep shapes; mark inactive with NaN
 
             cov_diff_list, rcov_diff_list, pf_rmse_list = [], [], []
+            pf_energy_distance_list = []
             need_trajectory_cache = (not use_running_metrics) or plot_figures
             running_metric_store = _init_running_test_batch_metrics() if use_running_metrics else None
             pf_metric_cache = None
@@ -3375,7 +3501,7 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
             if plot_prior_enabled:
                 ens_f_list = [torch.full_like(ens_v_a, float('nan'))]  # no prior at t=0
             loc_records = []
-            
+
             # Precompute noisy observations for all times (independent of active_mask)
             obs_y_list = []
             clean_h_list = []
@@ -3410,20 +3536,23 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                     metric_store=running_metric_store,
                     ens_step=ens_v_a,
                     true_step=batch_v[0],
+                    vs_p=getattr(args, "vs_p", 1.0),
+                    geometry=metric_geometry,
+                    dataset=metric_dataset,
                 )
                 rank_stats_step0 = compute_ensemble_rank_histogram(
                     ens_states=ens_v_a.unsqueeze(0),
                     true_states=batch_v[0].unsqueeze(0),
-                    projection_directions=rank_projection_dirs.to(device=ens_v_a.device, dtype=ens_v_a.dtype),
-                    num_projections=rank_num_projections,
                     tie_break=rank_tie_break,
                     seed=rank_projection_seed + batch_ind * max(1, len(batch_v)),
+                    return_rank_events=True,
                 )
-                rank_total_samples += _accumulate_rank_histogram_stats(
-                    rank_stats=rank_stats_step0,
-                    rank_counts_total=rank_counts_total,
-                    rank_counts_by_projection_total=rank_counts_by_projection_total,
-                    rank_projection_sample_counts_total=rank_projection_sample_counts_total,
+                rank_counts_total += rank_stats_step0["counts_by_dim"].to(dtype=torch.int64)
+                rank_sample_counts_total_by_dim += rank_stats_step0["sample_counts_by_dim"].to(dtype=torch.int64)
+                _accumulate_rank_histogram_events_(
+                    rank_counts_batch_by_traj_dim,
+                    rank_sample_counts_batch_by_traj_dim,
+                    rank_stats_step0,
                 )
 
             # Time loop
@@ -3444,13 +3573,16 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                                 step_idx=i,
                                 max_state_dims=PF_CRPS_STATE_DIMS,
                                 max_pca_dims=PF_CRPS_PCA_DIMS,
-                                return_details=True,
+                                return_details=True, dataset=getattr(args, "dataset", None),
                             )
                         _record_running_test_batch_step(
                             metric_store=running_metric_store,
                             ens_step=nan_ens_step,
                             true_step=batch_v[i + 1],
                             pf_sed_breakdown=pf_sed_step,
+                            vs_p=getattr(args, "vs_p", 1.0),
+                            geometry=metric_geometry,
+                            dataset=metric_dataset,
                         )
                     continue  # keep T length for plotting/metrics
 
@@ -3515,6 +3647,10 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
 
                 # Move to next analysis state
                 ens_v_a = ens_v_a_next
+                if args.dataset == "doubling1d":
+                    # Canonical torus coordinates for all evaluation metrics.
+                    # The doubling forecast is invariant under integer shifts.
+                    ens_v_a = torch.remainder(ens_v_a, 1.0)
                 if need_trajectory_cache:
                     ens_list.append(ens_v_a)
 
@@ -3536,6 +3672,12 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                     our_method_mean_a = torch.mean(ens_v_a.index_select(0, idx_active), dim=1)  # [B_active, d]
                     pf_rmse_active = torch.sqrt(torch.mean((our_method_mean_a - pf_mean_a)**2, dim=-1))  # [B_active]
 
+                    # Optional dataset-specific masking (rossler)
+                    if args.dataset == 'rossler':
+                        cond = batch_v[i + 1, :, 2] <= 5
+                        cond_active = cond.index_select(0, idx_active)
+                        pf_rmse_active = pf_rmse_active.masked_fill(cond_active, float('nan'))
+
                     # Scatter PF RMSE back to full B vector
                     pf_rmse_full = torch.full((B,), float('nan'), device=args.device)
                     pf_rmse_full.index_copy_(0, idx_active, pf_rmse_active)
@@ -3546,12 +3688,27 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                     cov_diff_active = torch.norm(cov_ens_a_active - pf_cov_ens_a, p='fro', dim=(-2, -1))
                     rcov_diff_active = cov_diff_active / torch.norm(pf_cov_ens_a, p='fro', dim=(-2, -1))
 
+                    if args.dataset == 'rossler':
+                        cond_active = cond.index_select(0, idx_active)
+                        cov_diff_active = cov_diff_active.masked_fill(cond_active, float('nan'))
+                        rcov_diff_active = rcov_diff_active.masked_fill(cond_active, float('nan'))
+
                     cov_diff_full = torch.full((B,), float('nan'), device=args.device)
                     rcov_diff_full = torch.full((B,), float('nan'), device=args.device)
                     cov_diff_full.index_copy_(0, idx_active, cov_diff_active)
                     rcov_diff_full.index_copy_(0, idx_active, rcov_diff_active)
                     cov_diff_list.append(cov_diff_full)
                     rcov_diff_list.append(rcov_diff_full)
+
+                    pf_energy_distance_step = _compute_pf_subsample_energy_distance_groups_step(
+                        ens_step=ens_v_a,
+                        pf_entry=pf_entry,
+                        step_idx=i,
+                        group_indices=pf_energy_distance_groups,
+                        dataset=getattr(args, "dataset", None),
+                    )
+                    if pf_energy_distance_step is not None:
+                        pf_energy_distance_list.append(pf_energy_distance_step)
 
                 if use_running_metrics:
                     pf_sed_step = None
@@ -3562,27 +3719,30 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                             step_idx=i,
                             max_state_dims=PF_CRPS_STATE_DIMS,
                             max_pca_dims=PF_CRPS_PCA_DIMS,
-                            return_details=True,
+                            return_details=True, dataset=getattr(args, "dataset", None),
                         )
                     _record_running_test_batch_step(
                         metric_store=running_metric_store,
                         ens_step=ens_v_a,
                         true_step=batch_v[i + 1],
                         pf_sed_breakdown=pf_sed_step,
+                        vs_p=getattr(args, "vs_p", 1.0),
+                        geometry=metric_geometry,
+                        dataset=metric_dataset,
                     )
                     rank_stats_step = compute_ensemble_rank_histogram(
                         ens_states=ens_v_a.unsqueeze(0),
                         true_states=batch_v[i + 1].unsqueeze(0),
-                        projection_directions=rank_projection_dirs.to(device=ens_v_a.device, dtype=ens_v_a.dtype),
-                        num_projections=rank_num_projections,
                         tie_break=rank_tie_break,
                         seed=rank_projection_seed + batch_ind * max(1, len(batch_v)) + (i + 1),
+                        return_rank_events=True,
                     )
-                    rank_total_samples += _accumulate_rank_histogram_stats(
-                        rank_stats=rank_stats_step,
-                        rank_counts_total=rank_counts_total,
-                        rank_counts_by_projection_total=rank_counts_by_projection_total,
-                        rank_projection_sample_counts_total=rank_projection_sample_counts_total,
+                    rank_counts_total += rank_stats_step["counts_by_dim"].to(dtype=torch.int64)
+                    rank_sample_counts_total_by_dim += rank_stats_step["sample_counts_by_dim"].to(dtype=torch.int64)
+                    _accumulate_rank_histogram_events_(
+                        rank_counts_batch_by_traj_dim,
+                        rank_sample_counts_batch_by_traj_dim,
+                        rank_stats_step,
                     )
 
             # Stack ensembles over time: [T, B, N, d]
@@ -3601,27 +3761,46 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                 rrmse_val = running_batch_metrics["rrmse_val"]
                 es1_steps = running_batch_metrics["es1_steps"]
                 es1_val = running_batch_metrics["es1_val"]
+                vs_val = running_batch_metrics["vs_val"]
                 truth_norm_steps = running_batch_metrics["truth_norm_steps"]
                 res1_step_vals = running_batch_metrics["res1_step_vals"]
                 res1_val = running_batch_metrics["res1_val"]
                 pf_sed_breakdown = running_batch_metrics["pf_sed_breakdown"]
                 rmse_val = running_batch_metrics["rmse_val"]
                 rms_val = running_batch_metrics["rms_val"]
-                rmv_val = running_batch_metrics["rmv_val"]
-                spread_error_ratio_val = running_batch_metrics["spread_error_ratio_val"]
-                spread_error_ratio_minus_1_val = running_batch_metrics["spread_error_ratio_minus_1_val"]
             else:
                 # Metrics (NaNs are handled later by masks)
-                rmse_steps = torch.sqrt(torch.mean((ens_tensor.mean(dim=2) - batch_v) ** 2, dim=2))
-                rms_steps = torch.sqrt(torch.mean((batch_v) ** 2, dim=2))
+                metric_ens_tensor, metric_batch_v = _prepare_test_metric_geometry(
+                    ens_states=ens_tensor,
+                    true_states=batch_v,
+                    geometry=metric_geometry,
+                    dataset=metric_dataset,
+                )
+                rmse_steps = torch.sqrt(
+                    torch.mean((metric_ens_tensor.mean(dim=2) - metric_batch_v) ** 2, dim=2)
+                )
+                rms_steps = torch.sqrt(torch.mean(metric_batch_v ** 2, dim=2))
                 rrmse_step_vals, rrmse_val = _compute_relative_metric_variants(
                     step_metric=rmse_steps,
                     step_reference=rms_steps,
                 )
 
-                es1_steps = compute_es(ens_states=ens_tensor, true_states=batch_v, norm_p=1)
+                es1_steps = compute_es(
+                    ens_states=ens_tensor if metric_dataset == "doubling1d" else metric_ens_tensor,
+                    true_states=batch_v if metric_dataset == "doubling1d" else metric_batch_v,
+                    norm_p=1,
+                    geometry=metric_geometry,
+                )
                 es1_val = torch.mean(es1_steps, dim=0)
-                truth_norm_steps = torch.norm(batch_v, p=2, dim=2)
+                vs_val = torch.mean(
+                    compute_variogram_score(
+                        ens_states=metric_ens_tensor,
+                        true_states=metric_batch_v,
+                        p=getattr(args, "vs_p", 1.0),
+                    ),
+                    dim=0,
+                )
+                truth_norm_steps = torch.norm(metric_batch_v, p=2, dim=2)
                 res1_step_vals, res1_val = _compute_relative_metric_variants(
                     step_metric=es1_steps,
                     step_reference=truth_norm_steps,
@@ -3632,7 +3811,7 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                         pf_entry=cached_pf_data[batch_ind],
                         max_state_dims=PF_CRPS_STATE_DIMS,
                         max_pca_dims=PF_CRPS_PCA_DIMS,
-                        return_details=True,
+                        return_details=True, dataset=getattr(args, "dataset", None),
                     )
                 else:
                     pf_sed_breakdown = _empty_pf_sed_breakdown(
@@ -3643,38 +3822,31 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                     )
                 rmse_val = torch.mean(rmse_steps, dim=0)
                 rms_val = torch.mean(rms_steps, dim=0)
-                rmv_val = torch.nanmean(compute_root_mean_variance(ens_tensor), dim=0)
-                spread_error_ratio_val = torch.nanmean(compute_spread_error_ratio(ens_tensor, batch_v), dim=0)
-                spread_error_ratio_minus_1_val = torch.nanmean(
-                    compute_spread_error_ratio_minus_1(ens_tensor, batch_v),
-                    dim=0,
-                )
 
                 rank_stats_batch = compute_ensemble_rank_histogram(
                     ens_states=ens_tensor,
                     true_states=batch_v,
-                    projection_directions=rank_projection_dirs.to(device=ens_tensor.device, dtype=ens_tensor.dtype),
-                    num_projections=rank_num_projections,
                     tie_break=rank_tie_break,
                     seed=rank_projection_seed + batch_ind,
+                    return_rank_events=True,
                 )
-                rank_total_samples += _accumulate_rank_histogram_stats(
-                    rank_stats=rank_stats_batch,
-                    rank_counts_total=rank_counts_total,
-                    rank_counts_by_projection_total=rank_counts_by_projection_total,
-                    rank_projection_sample_counts_total=rank_projection_sample_counts_total,
+                rank_counts_total += rank_stats_batch["counts_by_dim"].to(dtype=torch.int64)
+                rank_sample_counts_total_by_dim += rank_stats_batch["sample_counts_by_dim"].to(dtype=torch.int64)
+                _accumulate_rank_histogram_events_(
+                    rank_counts_batch_by_traj_dim,
+                    rank_sample_counts_batch_by_traj_dim,
+                    rank_stats_batch,
                 )
-            
+
+            rank_counts_by_traj_dim_batches.append(rank_counts_batch_by_traj_dim)
+            rank_sample_counts_by_traj_dim_batches.append(rank_sample_counts_batch_by_traj_dim)
+
             # Aggregate metrics
             all_results['rmse'] = torch.cat((all_results['rmse'], rmse_val))
             all_results['rrmse'] = torch.cat((all_results['rrmse'], rrmse_val))
             all_results['rrmse_step'] = _append_metric_step_matrix(all_results['rrmse_step'], rrmse_step_vals)
-            all_results['rmv'] = torch.cat((all_results['rmv'], rmv_val))
-            all_results['spread_error_ratio'] = torch.cat((all_results['spread_error_ratio'], spread_error_ratio_val))
-            all_results['spread_error_ratio_minus_1'] = torch.cat(
-                (all_results['spread_error_ratio_minus_1'], spread_error_ratio_minus_1_val)
-            )
             all_results['es1'] = torch.cat((all_results['es1'], es1_val))
+            all_results['vs'] = torch.cat((all_results['vs'], vs_val))
             all_results['res1'] = torch.cat((all_results['res1'], res1_val))
             all_results['res1_step'] = _append_metric_step_matrix(all_results['res1_step'], res1_step_vals)
             _append_pf_sed_breakdown(all_results, pf_sed_breakdown)
@@ -3684,9 +3856,25 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                 all_results['rcov_diff'] = torch.cat((all_results['rcov_diff'], torch.stack(rcov_diff_list).nanmean(0)))
                 all_results['pf_rmse'] = torch.cat((all_results['pf_rmse'], torch.stack(pf_rmse_list).nanmean(0)))
                 all_results['pf_rrmse'] = torch.cat((all_results['pf_rrmse'], torch.stack(pf_rmse_list).nanmean(0) / rms_val))
-            
+            if pf_energy_distance_enabled:
+                if len(pf_energy_distance_list) > 0:
+                    pf_energy_distance_batch = torch.stack(pf_energy_distance_list).nanmean(0)
+                else:
+                    pf_energy_distance_batch = torch.full(
+                        (B, len(pf_energy_distance_groups)),
+                        float("nan"),
+                        device=args.device,
+                        dtype=torch.float32,
+                    )
+                all_results['pf_energy_distance'] = torch.cat(
+                    (
+                        all_results['pf_energy_distance'],
+                        pf_energy_distance_batch,
+                    )
+                )
+
             # Localization tensor collection (unchanged)
-            if args.v != "EtE" and not args.no_localization and len(loc_records) > 0:
+            if args.v == "CorrTerms" and not args.no_localization and len(loc_records) > 0:
                 current_loc_tensor = torch.stack(loc_records).unsqueeze(0)
                 if loc_tensor_all_batches is None:
                     loc_tensor_all_batches = current_loc_tensor
@@ -3775,7 +3963,7 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
                                 enable_highdim_slices=True,
                             )
             batch_start_index += B
-    
+
     if plot_figures and plot_mode == "adaptive":
         if pf_style_projection_enabled:
             nan_per_step = torch.isnan(ens_tensor).any(dim=(2, 3))
@@ -3854,14 +4042,18 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
 
     # Final metrics
     final_metrics = {}
-    
+    if args.pf_verification:
+        reference_versions = {entry.get("pf_weight_version") for entry in cached_pf_data}
+        final_metrics["pf_reference"] = {
+            "weight_version": next(iter(reference_versions)) if len(reference_versions) == 1 else "mixed",
+            "archived_reference": None in reference_versions,
+            "verification_seed": getattr(args, "pf_verification_seed", 42),
+        }
+
     if all_results['rrmse'].numel() == 0:
         metrics_keys = ['mean_rmse', 'std_rmse',
                         'mean_rrmse', 'std_rrmse', 'mean_rrmse_step', 'std_rrmse_step',
-                        'mean_rrmse_traj', 'std_rrmse_traj', 'mean_rmv', 'std_rmv',
-                        'mean_spread_error_ratio', 'std_spread_error_ratio',
-                        'mean_spread_error_ratio_minus_1', 'std_spread_error_ratio_minus_1',
-                        'mean_es1', 'std_es1', 'mean_res1', 'std_res1',
+                        'mean_rrmse_traj', 'std_rrmse_traj', 'mean_es1', 'std_es1', 'mean_res1', 'std_res1',
                         'mean_res1_step', 'std_res1_step', 'mean_res1_traj', 'std_res1_traj',
                         'mean_pf_sed', 'std_pf_sed',
                         'mean_pf_cov_diff', 'std_pf_cov_diff',
@@ -3872,14 +4064,11 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
     else:
         nan_mask = torch.isnan(all_results['rrmse'])
         valid_B_mask = ~nan_mask
-        
+
         if not valid_B_mask.any():
             metrics_keys = ['mean_rmse', 'std_rmse',
                             'mean_rrmse', 'std_rrmse', 'mean_rrmse_step', 'std_rrmse_step',
-                            'mean_rrmse_traj', 'std_rrmse_traj', 'mean_rmv', 'std_rmv',
-                            'mean_spread_error_ratio', 'std_spread_error_ratio',
-                            'mean_spread_error_ratio_minus_1', 'std_spread_error_ratio_minus_1',
-                            'mean_es1', 'std_es1', 'mean_res1', 'std_res1',
+                            'mean_rrmse_traj', 'std_rrmse_traj', 'mean_es1', 'std_es1', 'mean_res1', 'std_res1',
                             'mean_res1_step', 'std_res1_step', 'mean_res1_traj', 'std_res1_traj',
                             'mean_pf_sed', 'std_pf_sed',
                             'mean_pf_cov_diff', 'std_pf_cov_diff',
@@ -3889,13 +4078,6 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
             final_metrics['no_nan_percent'] = 0.0
         else:
             final_metrics['mean_rmse'], final_metrics['std_rmse'] = get_mean_std(all_results['rmse'][valid_B_mask])
-            final_metrics['mean_rmv'], final_metrics['std_rmv'] = get_mean_std(all_results['rmv'][valid_B_mask])
-            final_metrics['mean_spread_error_ratio'], final_metrics['std_spread_error_ratio'] = get_mean_std(
-                all_results['spread_error_ratio'][valid_B_mask]
-            )
-            final_metrics['mean_spread_error_ratio_minus_1'], final_metrics['std_spread_error_ratio_minus_1'] = get_mean_std(
-                all_results['spread_error_ratio_minus_1'][valid_B_mask]
-            )
             final_metrics['mean_es1'], final_metrics['std_es1'] = get_mean_std(all_results['es1'][valid_B_mask])
             final_metrics['no_nan_percent'] = torch.sum(valid_B_mask).float() / all_results['rrmse'].numel() * 100.0
             if args.pf_verification:
@@ -3907,13 +4089,19 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
     # Keep PF-SED masking consistent with RMSE masking:
     # if valid_B_mask exists (even if all False), pass it through so summaries become NaN.
     valid_mask_for_pf = valid_B_mask if ('valid_B_mask' in locals()) else None
+    final_metrics['mean_vs'], final_metrics['std_vs'] = _get_masked_traj_metric_mean_std(
+        all_results['vs'], valid_mask_for_pf
+    )
     _add_relative_metric_summary_metrics(final_metrics, all_results, valid_mask_for_pf, metric_key='rrmse')
     _add_relative_metric_summary_metrics(final_metrics, all_results, valid_mask_for_pf, metric_key='res1')
     _add_pf_sed_summary_metrics(final_metrics, all_results, valid_mask_for_pf)
-    final_metrics['mean_ser'] = final_metrics.get('mean_spread_error_ratio', float('nan'))
-    final_metrics['std_ser'] = final_metrics.get('std_spread_error_ratio', float('nan'))
-    final_metrics['mean_ser_minus_1'] = final_metrics.get('mean_spread_error_ratio_minus_1', float('nan'))
-    final_metrics['std_ser_minus_1'] = final_metrics.get('std_spread_error_ratio_minus_1', float('nan'))
+    _add_pf_energy_distance_summary_metrics(
+        final_metrics,
+        all_results,
+        valid_mask_for_pf,
+        enabled=pf_energy_distance_enabled,
+        group_indices=pf_energy_distance_groups,
+    )
 
     snr_values = all_results['snr_var']
     finite_snr_mask = torch.isfinite(snr_values)
@@ -3923,29 +4111,41 @@ def test_model(loader, model_list, args, infl=1, H_info=None, plot_figures=True,
         final_metrics['mean_snr_var'] = float('nan')
         final_metrics['std_snr_var'] = float('nan')
 
-    if rank_total_samples > 0:
-        rank_probs = rank_counts_total.to(torch.float64) / float(rank_total_samples)
-        rank_freq_var, rank_freq_var_by_projection = _finalize_normalized_rank_freq_var(
-            rank_counts_by_projection_total=rank_counts_by_projection_total,
-            rank_projection_sample_counts_total=rank_projection_sample_counts_total,
-            ensemble_size=int(args.N),
+    if torch.any(rank_sample_counts_total_by_dim > 0):
+        rank_stats_total = summarize_rank_histogram_counts_by_dim(
+            rank_counts_total,
+            rank_sample_counts_total_by_dim,
         )
-
-        final_metrics['rank_hist_counts'] = rank_counts_total.tolist()
-        final_metrics['rank_hist_probs'] = rank_probs.to(torch.float32).tolist()
-        final_metrics['rank_total_samples'] = int(rank_total_samples)
-        final_metrics['rank_num_projections'] = int(rank_num_projections)
-        final_metrics['rank_projection_sample_counts'] = rank_projection_sample_counts_total.tolist()
-        final_metrics['rank_freq_var_by_projection'] = rank_freq_var_by_projection
-        final_metrics['rank_freq_var'] = rank_freq_var
+        final_metrics['rank_hist_counts'] = rank_stats_total['counts'].tolist()
+        final_metrics['rank_hist_probs'] = rank_stats_total['probabilities'].tolist()
+        final_metrics['rank_total_samples'] = int(rank_stats_total['total_samples'])
+        final_metrics['rank_num_state_dims'] = int(rank_stats_total['num_state_dims'])
+        final_metrics['rank_freq_var'] = float(rank_stats_total['freq_var'])
+        final_metrics['rank_freq_var_by_dim'] = rank_stats_total['freq_var_by_dim'].tolist()
     else:
         final_metrics['rank_hist_counts'] = [0 for _ in range(int(args.N) + 1)]
         final_metrics['rank_hist_probs'] = [float('nan') for _ in range(int(args.N) + 1)]
         final_metrics['rank_total_samples'] = 0
-        final_metrics['rank_num_projections'] = int(rank_num_projections)
-        final_metrics['rank_projection_sample_counts'] = [0 for _ in range(int(rank_num_projections))]
-        final_metrics['rank_freq_var_by_projection'] = [float('nan') for _ in range(int(rank_num_projections))]
+        final_metrics['rank_num_state_dims'] = int(rank_state_dim)
         final_metrics['rank_freq_var'] = float('nan')
+        final_metrics['rank_freq_var_by_dim'] = [float('nan') for _ in range(int(rank_state_dim))]
+
+    final_metrics['metric_geometry'] = (
+        'unit_circle_chordal' if metric_dataset == 'doubling1d' else 'euclidean'
+    )
+    final_metrics['metric_geometry_version'] = 2
+    final_metrics['pf_sed_geometry'] = (
+        'unit_circle_chordal_quantile_ed' if metric_dataset == 'doubling1d'
+        else 'projected_quantile_ed'
+    )
+    final_metrics['pf_sed_geometry_version'] = 2
+
+    _add_rank_trajectory_summary_metrics(
+        final_metrics,
+        rank_counts_by_traj_dim_batches,
+        rank_sample_counts_by_traj_dim_batches,
+        valid_mask_for_pf,
+    )
 
     # ---- NEW: compute analysis-step timing stats and attach to final_metrics ----
     if len(assim_step_times) > 0:
@@ -4010,17 +4210,8 @@ def print_test_results(results):
         _print_mean_std_metric(results, "RRMSE", "mean_rrmse", "std_rrmse")
     elif not printed_rrmse_traj:
         _print_mean_std_metric(results, "RRMSE-traj", "mean_rrmse", "std_rrmse")
-    _print_mean_std_metric(results, "RMV", "mean_rmv", "std_rmv")
-    if not _print_mean_std_metric(results, "SER", "mean_ser", "std_ser"):
-        _print_mean_std_metric(results, "SER", "mean_spread_error_ratio", "std_spread_error_ratio")
-    if not _print_mean_std_metric(results, "SER-1", "mean_ser_minus_1", "std_ser_minus_1"):
-        _print_mean_std_metric(
-            results,
-            "SER-1",
-            "mean_spread_error_ratio_minus_1",
-            "std_spread_error_ratio_minus_1",
-        )
     _print_mean_std_metric(results, "ES1", "mean_es1", "std_es1")
+    _print_mean_std_metric(results, "VS", "mean_vs", "std_vs", skip_nan=True)
     printed_res1_step = _print_mean_std_metric(results, "RES1-step", "mean_res1_step", "std_res1_step")
     printed_res1_traj = _print_mean_std_metric(results, "RES1-traj", "mean_res1_traj", "std_res1_traj")
     if not printed_res1_step and not printed_res1_traj:
@@ -4072,6 +4263,44 @@ def print_test_results(results):
     _print_mean_std_metric(results, "PF-RCov-Diff", "mean_pf_rcov_diff", "std_pf_rcov_diff", skip_nan=True)
     _print_mean_std_metric(results, "PF-RMSE", "mean_pf_rmse", "std_pf_rmse", skip_nan=True)
     _print_mean_std_metric(results, "PF-RRMSE", "mean_pf_rrmse", "std_pf_rrmse", skip_nan=True)
+    pf_ed_groups = results.get("pf_energy_distance_subsample_groups", None)
+    pf_ed_group_means = results.get("mean_pf_energy_distance_by_group", None)
+    pf_ed_group_stds = results.get("std_pf_energy_distance_by_group", None)
+    pf_ed_group_ses = results.get("se_pf_energy_distance_by_group", None)
+    pf_ed_group_counts = results.get("pf_energy_distance_valid_trajectories_by_group", None)
+    if (
+        isinstance(pf_ed_groups, (list, tuple))
+        and isinstance(pf_ed_group_means, (list, tuple))
+        and len(pf_ed_groups) == len(pf_ed_group_means)
+    ):
+        for group_pos, group_idx in enumerate(pf_ed_groups):
+            group_mean = float(pf_ed_group_means[group_pos])
+            group_std = float(pf_ed_group_stds[group_pos])
+            group_se = float(pf_ed_group_ses[group_pos])
+            group_count = int(pf_ed_group_counts[group_pos])
+            print(
+                f"PF-ED-1000[group={group_idx}]: mean={group_mean:.6g}, "
+                f"trajectory-std={group_std:.6g}, trajectory-SE={group_se:.6g}, "
+                f"n={group_count}"
+            )
+        if len(pf_ed_groups) > 1:
+            print(
+                f"PF-ED-1000[{len(pf_ed_groups)}-group aggregate]: "
+                f"mean={float(results['mean_pf_energy_distance']):.6g}, "
+                f"group-std={float(results['std_pf_energy_distance']):.6g}, "
+                f"group-SE={float(results['se_pf_energy_distance']):.6g}"
+            )
+    else:
+        # Backward-compatible display for records produced before group details
+        # were stored.
+        pf_ed_group = results.get("pf_energy_distance_subsample_group", 0)
+        _print_mean_std_metric(
+            results,
+            f"PF-ED-1000[group={pf_ed_group}]",
+            "mean_pf_energy_distance",
+            "std_pf_energy_distance",
+            skip_nan=True,
+        )
 
     # Percentage of non-NaN trajectories
     if 'no_nan_percent' in results:
@@ -4081,18 +4310,9 @@ def print_test_results(results):
 
     if 'rank_freq_var' in results:
         rank_total = results.get('rank_total_samples', 0)
-        rank_proj = results.get('rank_num_projections', None)
-        rank_proj_str = f", projections={rank_proj}" if rank_proj is not None else ""
-        rank_projection_samples = results.get('rank_projection_sample_counts', None)
-        if isinstance(rank_projection_samples, (list, tuple)) and len(rank_projection_samples) > 0:
-            unique_samples = sorted({int(x) for x in rank_projection_samples})
-            if len(unique_samples) == 1:
-                sample_str = f", samples_per_projection={unique_samples[0]}, total_rank_entries={rank_total}"
-            else:
-                sample_str = f", samples_per_projection={list(rank_projection_samples)}, total_rank_entries={rank_total}"
-        else:
-            sample_str = f", total_rank_entries={rank_total}"
-        print(f"Rank-Hist FreqVar: {results['rank_freq_var']:.4f}{rank_proj_str}{sample_str}")
+        rank_dims = results.get('rank_num_state_dims', None)
+        rank_dims_str = f", dims={rank_dims}" if rank_dims is not None else ""
+        print(f"Rank-Hist FreqVar: {results['rank_freq_var']:.4f}{rank_dims_str}, samples_per_dim={rank_total}")
     if 'rank_hist_probs' in results:
         probs = results['rank_hist_probs']
         if isinstance(probs, (list, tuple)) and len(probs) <= 32:
@@ -4195,6 +4415,8 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
 
     m = args.N
     test_noise_gen = get_test_noise_generator(args)
+    test_init_plan = _make_test_initialization_plan(args, args.device)
+    print(f"Test initialization: {describe_test_initialization(args)}")
 
     # Select forward function
     forward_fun = _get_forward_fun(args)
@@ -4212,19 +4434,28 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
 
     # Optional PF cache
     cached_pf_data = None
+    pf_energy_distance_groups: Tuple[int, ...] = ()
+    pf_energy_distance_enabled = False
     if args.pf_verification:
         cached_pf_data = _load_cached_pf_avg_results(loader=loader, args=args)
-    use_running_metrics = bool(getattr(args, "running_loss", True))
+        pf_energy_distance_groups = _resolve_pf_energy_distance_groups(cached_pf_data, args)
+        pf_energy_distance_enabled = len(pf_energy_distance_groups) > 0
+        if pf_energy_distance_enabled:
+            print(
+                "PF subsample energy-distance verification enabled "
+                f"(saved group indices {list(pf_energy_distance_groups)}, 0=first)."
+            )
+    use_running_metrics = bool(getattr(args, "streaming_metrics", False))
+    metric_dataset = str(getattr(args, "dataset", "") or "").lower()
+    metric_geometry = "circle" if metric_dataset == "doubling1d" else "euclidean"
 
     # Aggregated results
     all_results = {
         'rmse': torch.empty(0, device=args.device),
         'rrmse': torch.empty(0, device=args.device),
         'rrmse_step': None,
-        'rmv': torch.empty(0, device=args.device),
-        'spread_error_ratio': torch.empty(0, device=args.device),
-        'spread_error_ratio_minus_1': torch.empty(0, device=args.device),
         'es1': torch.empty(0, device=args.device),
+        'vs': torch.empty(0, device=args.device),
         'res1': torch.empty(0, device=args.device),
         'res1_step': None,
         'pf_sed': torch.empty(0, device=args.device),
@@ -4237,6 +4468,9 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
         'rcov_diff': torch.empty(0, device=args.device),
         'pf_rmse': torch.empty(0, device=args.device),
         'pf_rrmse': torch.empty(0, device=args.device),
+        'pf_energy_distance': torch.empty(
+            (0, len(pf_energy_distance_groups)), device=args.device
+        ),
     }
 
     # NEW: timing collectors
@@ -4247,32 +4481,25 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
     batch_start_index = 0
     pf_style_projection_enabled = bool(
         args.pf_verification
-        and str(getattr(args, "dataset", "")).lower() != "doubling1d"
+        and str(getattr(args, "dataset", "")).lower() not in {"doubling1d", "complex2d"}
         and int(getattr(args, "ori_dim", 0)) >= 3
     )
     plot_prior_enabled = bool(
         plot_figures and (
-            args.dataset in {"lorenz63", "doubling1d"} or pf_style_projection_enabled
+            args.dataset in {"lorenz63", "doubling1d", "complex2d"} or pf_style_projection_enabled
         )
     )
-    rank_num_projections = max(1, int(getattr(args, "rank_num_projections", 8)))
+    rank_state_dim = int(args.ori_dim)
     rank_seed_default = _safe_int_seed(getattr(args, "seed", None), default=0)
     rank_projection_seed = _safe_int_seed(
         getattr(args, "rank_projection_seed", None),
         default=rank_seed_default,
     )
     rank_tie_break = str(getattr(args, "rank_tie_break", "random")).lower()
-    rank_projection_dirs = sample_projection_directions(
-        state_dim=int(args.ori_dim),
-        num_projections=rank_num_projections,
-        device=args.device,
-        dtype=torch.float32,
-        seed=rank_projection_seed,
-    )
-    rank_counts_total = torch.zeros(int(args.N) + 1, dtype=torch.int64)
-    rank_counts_by_projection_total = torch.zeros(rank_num_projections, int(args.N) + 1, dtype=torch.int64)
-    rank_projection_sample_counts_total = torch.zeros(rank_num_projections, dtype=torch.int64)
-    rank_total_samples = 0
+    rank_counts_total = torch.zeros((rank_state_dim, int(args.N) + 1), dtype=torch.int64)
+    rank_sample_counts_total_by_dim = torch.zeros(rank_state_dim, dtype=torch.int64)
+    rank_counts_by_traj_dim_batches: List[torch.Tensor] = []
+    rank_sample_counts_by_traj_dim_batches: List[torch.Tensor] = []
 
     with torch.no_grad():
         for batch_ind, batch_v in enumerate(loader):
@@ -4280,16 +4507,30 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
 
             # ---- NEW: active mask per-trajectory (B,) ----
             B = batch_v.shape[1]
+            rank_counts_batch_by_traj_dim = torch.zeros(
+                (B, rank_state_dim, int(args.N) + 1),
+                dtype=torch.int64,
+            )
+            rank_sample_counts_batch_by_traj_dim = torch.zeros(
+                (B, rank_state_dim),
+                dtype=torch.int64,
+            )
             active_mask = torch.ones(B, dtype=torch.bool, device=args.device)
 
             # Initialize ensemble analysis at t0: [B, N, d]
-            ens_v_a = batch_v[0].unsqueeze(1).repeat(1, m, 1)
-            ens_v_a += torch.randn_like(ens_v_a, device=args.device) * args.sigma_ens
+            ens_v_a = _sample_test_initial_ensemble(
+                v0=batch_v[0],
+                ensemble_size=m,
+                args=args,
+                initialization_plan=test_init_plan,
+                trajectory_start_index=batch_start_index,
+            )
 
-            # Detect NaN at initialization and deactivate those trajectories
-            init_nan = torch.isnan(ens_v_a).any(dim=(1, 2))
-            if init_nan.any():
-                active_mask = active_mask & (~init_nan)
+            # Detect non-finite values at initialization and deactivate only
+            # those trajectories.
+            init_nonfinite = (~torch.isfinite(ens_v_a)).any(dim=(1, 2))
+            if init_nonfinite.any():
+                active_mask = active_mask & (~init_nonfinite)
                 # Fill NaNs for the deactivated ones to keep shapes consistent
                 ens_v_a[~active_mask] = torch.nan
 
@@ -4308,6 +4549,7 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
             if plot_prior_enabled:
                 ens_f_list = [torch.full_like(ens_v_a, float('nan'))]  # no prior at t=0
             cov_diff_list, rcov_diff_list, pf_rmse_list = [], [], []
+            pf_energy_distance_list = []
 
             # Precompute noisy observations y_t for all t (shape aligned to H_fun outputs)
             obs_y_list = []
@@ -4334,6 +4576,57 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                 dtype=batch_v.dtype,
             )
 
+            # Stochastic-map sparsity depends only on the static observation
+            # geometry, order, and cutoff. Build it once per loader batch,
+            # outside the assimilation-time loop.
+            stochastic_map_radius_runtime = None
+            stochastic_map_geometry_runtime = None
+            stochastic_map_order_runtime = None
+            stochastic_map_regularization_runtime = None
+            stochastic_map_width_scale_runtime = None
+            stochastic_map_newton_iterations_runtime = None
+            stochastic_map_structure_plan_runtime = None
+            loc_lxx_runtime = None
+            if args.v == 'StochasticMap':
+                if not bool(getattr(args, 'obs_has_direct_locs', False)):
+                    raise ValueError(
+                        "StochasticMap requires coordinate-wise direct observations "
+                        "(identity or a scalar post-function applied independently at obs_inds)."
+                    )
+                stochastic_map_radius_runtime = (
+                    None
+                    if args.dataset != 'lorenz96' or loc_radius is None
+                    else float(loc_radius)
+                )
+                stochastic_map_geometry_runtime = (
+                    'circle' if args.dataset == 'doubling1d' else 'euclidean'
+                )
+                stochastic_map_order_runtime = int(
+                    getattr(args, 'stochastic_map_order', 2)
+                )
+                stochastic_map_regularization_runtime = float(
+                    getattr(args, 'stochastic_map_regularization', 0.0)
+                )
+                stochastic_map_width_scale_runtime = float(
+                    getattr(args, 'stochastic_map_width_scale', 2.0)
+                )
+                stochastic_map_newton_iterations_runtime = int(
+                    getattr(args, 'stochastic_map_newton_iterations', 30)
+                )
+                loc_lxx_runtime = pairwise_distances(
+                    coords_state_runtime,
+                    coords_state_runtime,
+                    domain=loc_domain_runtime,
+                ).to(device=args.device, dtype=batch_v.dtype)
+                stochastic_map_structure_plan_runtime = (
+                    build_stochastic_map_structure_plan(
+                        state_observation_distances=loc_lvy_runtime,
+                        state_state_distances=loc_lxx_runtime,
+                        map_order=stochastic_map_order_runtime,
+                        localization_radius=stochastic_map_radius_runtime,
+                    )
+                )
+
             h_tensor = torch.stack(clean_h_list, dim=0)
             snr_var_batch = _compute_traj_snr_var_from_hvalues(h_tensor, args.sigma_y)
             all_results['snr_var'] = torch.cat((all_results['snr_var'], snr_var_batch))
@@ -4343,20 +4636,23 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                     metric_store=running_metric_store,
                     ens_step=ens_v_a,
                     true_step=batch_v[0],
+                    vs_p=getattr(args, "vs_p", 1.0),
+                    geometry=metric_geometry,
+                    dataset=metric_dataset,
                 )
                 rank_stats_step0 = compute_ensemble_rank_histogram(
                     ens_states=ens_v_a.unsqueeze(0),
                     true_states=batch_v[0].unsqueeze(0),
-                    projection_directions=rank_projection_dirs.to(device=ens_v_a.device, dtype=ens_v_a.dtype),
-                    num_projections=rank_num_projections,
                     tie_break=rank_tie_break,
                     seed=rank_projection_seed + batch_ind * max(1, len(batch_v)),
+                    return_rank_events=True,
                 )
-                rank_total_samples += _accumulate_rank_histogram_stats(
-                    rank_stats=rank_stats_step0,
-                    rank_counts_total=rank_counts_total,
-                    rank_counts_by_projection_total=rank_counts_by_projection_total,
-                    rank_projection_sample_counts_total=rank_projection_sample_counts_total,
+                rank_counts_total += rank_stats_step0["counts_by_dim"].to(dtype=torch.int64)
+                rank_sample_counts_total_by_dim += rank_stats_step0["sample_counts_by_dim"].to(dtype=torch.int64)
+                _accumulate_rank_histogram_events_(
+                    rank_counts_batch_by_traj_dim,
+                    rank_sample_counts_batch_by_traj_dim,
+                    rank_stats_step0,
                 )
 
             # Time loop
@@ -4382,13 +4678,16 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                                 step_idx=i,
                                 max_state_dims=PF_CRPS_STATE_DIMS,
                                 max_pca_dims=PF_CRPS_PCA_DIMS,
-                                return_details=True,
+                                return_details=True, dataset=getattr(args, "dataset", None),
                             )
                         _record_running_test_batch_step(
                             metric_store=running_metric_store,
                             ens_step=nan_ens_step,
                             true_step=batch_v[i + 1],
                             pf_sed_breakdown=pf_sed_step,
+                            vs_p=getattr(args, "vs_p", 1.0),
+                            geometry=metric_geometry,
+                            dataset=metric_dataset,
                         )
                     # Record a zero-duration placeholder for clarity? No: skip to avoid bias
                     continue
@@ -4404,10 +4703,11 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                 else:
                     ens_v_f = _forecast_ensemble(args, ens_v_a, i, forward_fun)
 
-                # ---- NEW: detect NaNs in forecast and deactivate offending trajectories ----
-                nan_now = torch.isnan(ens_v_f).any(dim=(1, 2))
-                if nan_now.any():
-                    active_mask = active_mask & (~nan_now)
+                # Detect any non-finite forecast.  In particular, one infinity
+                # must not invalidate the next batched analysis call.
+                nonfinite_now = (~torch.isfinite(ens_v_f)).any(dim=(1, 2))
+                if nonfinite_now.any():
+                    active_mask = active_mask & (~nonfinite_now)
                     ens_v_f[~active_mask] = torch.nan
                 if plot_prior_enabled:
                     ens_f_list.append(ens_v_f)
@@ -4449,6 +4749,30 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                             localization_radius=letkf_radius, coords_state=coords_state_runtime,
                             coords_obs=coords_obs_runtime, localization_domain=loc_domain_runtime)
 
+                    elif args.v == 'StochasticMap':
+                        ens_v_a_active, _ = stochastic_map_filter_analysis(
+                            forecast_ensemble=ens_v_f_active,
+                            observation_y=obs_y_active,
+                            observation_operator_ens=H_fun,
+                            sigma_y=args.sigma_y,
+                            map_order=stochastic_map_order_runtime,
+                            inflation_factor=float(infl),
+                            localization_radius=stochastic_map_radius_runtime,
+                            state_observation_distances=loc_lvy_runtime,
+                            state_state_distances=loc_lxx_runtime,
+                            observation_state_indices=torch.as_tensor(
+                                args.obs_coord_inds,
+                                device=ens_v_f_active.device,
+                                dtype=torch.long,
+                            ),
+                            structure_plan=stochastic_map_structure_plan_runtime,
+                            geometry=stochastic_map_geometry_runtime,
+                            width_scale=stochastic_map_width_scale_runtime,
+                            regularization=stochastic_map_regularization_runtime,
+                            newton_iterations=stochastic_map_newton_iterations_runtime,
+                        )
+
+
                     elif args.v.startswith('iEnKS'):
                         ienks_radius = None if loc_radius is None else float(loc_radius)
                         E_smoothed_at_start, _ = ensemble_kalman_filter_analysis(
@@ -4457,7 +4781,7 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                             method=args.v,
                             localization_radius=ienks_radius,
                             coords_state=coords_state_runtime,
-                            coords_obs=coords_obs_runtime, 
+                            coords_obs=coords_obs_runtime,
                             localization_domain=loc_domain_runtime,
                             ienks_lag=1,
                             ienks_niter=10,
@@ -4471,14 +4795,25 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                     else:
                         raise NotImplementedError(f"The filter {args.v} is not implemented")
 
-                    # Clamp only on active subset
-                    ens_v_a_active = torch.clamp(ens_v_a_active, min=-args.clamp, max=args.clamp)
+                    # Clipping would alter the stochastic-map transport and
+                    # would silently hide a numerically unstable stochastic map.
+                    if args.v != 'StochasticMap':
+                        ens_v_a_active = torch.clamp(ens_v_a_active, min=-args.clamp, max=args.clamp)
+
+                    nonfinite_analysis = (~torch.isfinite(ens_v_a_active)).any(dim=(1, 2))
+                    if nonfinite_analysis.any():
+                        failed_indices = idx_active[nonfinite_analysis]
+                        active_mask[failed_indices] = False
+                        ens_v_a_active[nonfinite_analysis] = torch.nan
 
                     # Scatter back active results into full tensor; inactive stay NaN
                     ens_v_a_next.index_copy_(0, idx_active, ens_v_a_active)
 
                 # Move to next analysis state (NaN for inactive, valid values for active)
                 ens_v_a = ens_v_a_next
+                if args.dataset == "doubling1d":
+                    # Match learned-model evaluation before caching or scoring.
+                    ens_v_a = torch.remainder(ens_v_a, 1.0)
 
                 # Append for metrics (inactive remain NaN)
                 if need_trajectory_cache:
@@ -4525,27 +4860,30 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                             step_idx=i,
                             max_state_dims=PF_CRPS_STATE_DIMS,
                             max_pca_dims=PF_CRPS_PCA_DIMS,
-                            return_details=True,
+                            return_details=True, dataset=getattr(args, "dataset", None),
                         )
                     _record_running_test_batch_step(
                         metric_store=running_metric_store,
                         ens_step=ens_v_a,
                         true_step=batch_v[i + 1],
                         pf_sed_breakdown=pf_sed_step,
+                        vs_p=getattr(args, "vs_p", 1.0),
+                        geometry=metric_geometry,
+                        dataset=metric_dataset,
                     )
                     rank_stats_step = compute_ensemble_rank_histogram(
                         ens_states=ens_v_a.unsqueeze(0),
                         true_states=batch_v[i + 1].unsqueeze(0),
-                        projection_directions=rank_projection_dirs.to(device=ens_v_a.device, dtype=ens_v_a.dtype),
-                        num_projections=rank_num_projections,
                         tie_break=rank_tie_break,
                         seed=rank_projection_seed + batch_ind * max(1, len(batch_v)) + (i + 1),
+                        return_rank_events=True,
                     )
-                    rank_total_samples += _accumulate_rank_histogram_stats(
-                        rank_stats=rank_stats_step,
-                        rank_counts_total=rank_counts_total,
-                        rank_counts_by_projection_total=rank_counts_by_projection_total,
-                        rank_projection_sample_counts_total=rank_projection_sample_counts_total,
+                    rank_counts_total += rank_stats_step["counts_by_dim"].to(dtype=torch.int64)
+                    rank_sample_counts_total_by_dim += rank_stats_step["sample_counts_by_dim"].to(dtype=torch.int64)
+                    _accumulate_rank_histogram_events_(
+                        rank_counts_batch_by_traj_dim,
+                        rank_sample_counts_batch_by_traj_dim,
+                        rank_stats_step,
                     )
 
                 # ---- NEW: stop timing and record ----
@@ -4557,6 +4895,19 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                 if num_active > 0:
                     assim_step_times_weighted.extend([duration] * num_active)
                 # If no active, we skip weighting to avoid bias
+
+                # Keep the optional O(S^2) reference metric outside the
+                # assimilation timing reported above.
+                if args.pf_verification and idx_active.numel() > 0:
+                    pf_energy_distance_step = _compute_pf_subsample_energy_distance_groups_step(
+                        ens_step=ens_v_a,
+                        pf_entry=cached_pf_data[batch_ind],
+                        step_idx=i,
+                        group_indices=pf_energy_distance_groups,
+                        dataset=getattr(args, "dataset", None),
+                    )
+                    if pf_energy_distance_step is not None:
+                        pf_energy_distance_list.append(pf_energy_distance_step)
 
             # Stack ensembles over time: [T, B, N, d]
             ens_tensor = torch.stack(ens_list) if need_trajectory_cache else None
@@ -4574,26 +4925,45 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                 rrmse_val = running_batch_metrics["rrmse_val"]
                 es1_steps = running_batch_metrics["es1_steps"]
                 es1_val = running_batch_metrics["es1_val"]
+                vs_val = running_batch_metrics["vs_val"]
                 truth_norm_steps = running_batch_metrics["truth_norm_steps"]
                 res1_step_vals = running_batch_metrics["res1_step_vals"]
                 res1_val = running_batch_metrics["res1_val"]
                 pf_sed_breakdown = running_batch_metrics["pf_sed_breakdown"]
                 rmse_val = running_batch_metrics["rmse_val"]
                 rms_val = running_batch_metrics["rms_val"]
-                rmv_val = running_batch_metrics["rmv_val"]
-                spread_error_ratio_val = running_batch_metrics["spread_error_ratio_val"]
-                spread_error_ratio_minus_1_val = running_batch_metrics["spread_error_ratio_minus_1_val"]
             else:
-                rmse_steps = torch.sqrt(torch.mean((ens_tensor.mean(dim=2) - batch_v) ** 2, dim=2))
-                rms_steps = torch.sqrt(torch.mean((batch_v) ** 2, dim=2))
+                metric_ens_tensor, metric_batch_v = _prepare_test_metric_geometry(
+                    ens_states=ens_tensor,
+                    true_states=batch_v,
+                    geometry=metric_geometry,
+                    dataset=metric_dataset,
+                )
+                rmse_steps = torch.sqrt(
+                    torch.mean((metric_ens_tensor.mean(dim=2) - metric_batch_v) ** 2, dim=2)
+                )
+                rms_steps = torch.sqrt(torch.mean(metric_batch_v ** 2, dim=2))
                 rrmse_step_vals, rrmse_val = _compute_relative_metric_variants(
                     step_metric=rmse_steps,
                     step_reference=rms_steps,
                 )
 
-                es1_steps = compute_es(ens_states=ens_tensor, true_states=batch_v, norm_p=1)
+                es1_steps = compute_es(
+                    ens_states=ens_tensor if metric_dataset == "doubling1d" else metric_ens_tensor,
+                    true_states=batch_v if metric_dataset == "doubling1d" else metric_batch_v,
+                    norm_p=1,
+                    geometry=metric_geometry,
+                )
                 es1_val = torch.mean(es1_steps, dim=0)
-                truth_norm_steps = torch.norm(batch_v, p=2, dim=2)
+                vs_val = torch.mean(
+                    compute_variogram_score(
+                        ens_states=metric_ens_tensor,
+                        true_states=metric_batch_v,
+                        p=getattr(args, "vs_p", 1.0),
+                    ),
+                    dim=0,
+                )
+                truth_norm_steps = torch.norm(metric_batch_v, p=2, dim=2)
                 res1_step_vals, res1_val = _compute_relative_metric_variants(
                     step_metric=es1_steps,
                     step_reference=truth_norm_steps,
@@ -4604,7 +4974,7 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                         pf_entry=cached_pf_data[batch_ind],
                         max_state_dims=PF_CRPS_STATE_DIMS,
                         max_pca_dims=PF_CRPS_PCA_DIMS,
-                        return_details=True,
+                        return_details=True, dataset=getattr(args, "dataset", None),
                     )
                 else:
                     pf_sed_breakdown = _empty_pf_sed_breakdown(
@@ -4615,37 +4985,30 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                     )
                 rmse_val = torch.mean(rmse_steps, dim=0)
                 rms_val = torch.mean(rms_steps, dim=0)
-                rmv_val = torch.nanmean(compute_root_mean_variance(ens_tensor), dim=0)
-                spread_error_ratio_val = torch.nanmean(compute_spread_error_ratio(ens_tensor, batch_v), dim=0)
-                spread_error_ratio_minus_1_val = torch.nanmean(
-                    compute_spread_error_ratio_minus_1(ens_tensor, batch_v),
-                    dim=0,
-                )
 
                 rank_stats_batch = compute_ensemble_rank_histogram(
                     ens_states=ens_tensor,
                     true_states=batch_v,
-                    projection_directions=rank_projection_dirs.to(device=ens_tensor.device, dtype=ens_tensor.dtype),
-                    num_projections=rank_num_projections,
                     tie_break=rank_tie_break,
                     seed=rank_projection_seed + batch_ind,
+                    return_rank_events=True,
                 )
-                rank_total_samples += _accumulate_rank_histogram_stats(
-                    rank_stats=rank_stats_batch,
-                    rank_counts_total=rank_counts_total,
-                    rank_counts_by_projection_total=rank_counts_by_projection_total,
-                    rank_projection_sample_counts_total=rank_projection_sample_counts_total,
+                rank_counts_total += rank_stats_batch["counts_by_dim"].to(dtype=torch.int64)
+                rank_sample_counts_total_by_dim += rank_stats_batch["sample_counts_by_dim"].to(dtype=torch.int64)
+                _accumulate_rank_histogram_events_(
+                    rank_counts_batch_by_traj_dim,
+                    rank_sample_counts_batch_by_traj_dim,
+                    rank_stats_batch,
                 )
+
+            rank_counts_by_traj_dim_batches.append(rank_counts_batch_by_traj_dim)
+            rank_sample_counts_by_traj_dim_batches.append(rank_sample_counts_batch_by_traj_dim)
 
             all_results['rmse'] = torch.cat((all_results['rmse'], rmse_val))
             all_results['rrmse'] = torch.cat((all_results['rrmse'], rrmse_val))
             all_results['rrmse_step'] = _append_metric_step_matrix(all_results['rrmse_step'], rrmse_step_vals)
-            all_results['rmv'] = torch.cat((all_results['rmv'], rmv_val))
-            all_results['spread_error_ratio'] = torch.cat((all_results['spread_error_ratio'], spread_error_ratio_val))
-            all_results['spread_error_ratio_minus_1'] = torch.cat(
-                (all_results['spread_error_ratio_minus_1'], spread_error_ratio_minus_1_val)
-            )
             all_results['es1'] = torch.cat((all_results['es1'], es1_val))
+            all_results['vs'] = torch.cat((all_results['vs'], vs_val))
             all_results['res1'] = torch.cat((all_results['res1'], res1_val))
             all_results['res1_step'] = _append_metric_step_matrix(all_results['res1_step'], res1_step_vals)
             _append_pf_sed_breakdown(all_results, pf_sed_breakdown)
@@ -4654,7 +5017,23 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
                 all_results['rcov_diff'] = torch.cat((all_results['rcov_diff'], torch.stack(rcov_diff_list).mean(0)))
                 all_results['pf_rmse'] = torch.cat((all_results['pf_rmse'], torch.stack(pf_rmse_list).mean(0)))
                 all_results['pf_rrmse'] = torch.cat((all_results['pf_rrmse'], torch.stack(pf_rmse_list).nanmean(0) / rms_val))
-            
+            if pf_energy_distance_enabled:
+                if len(pf_energy_distance_list) > 0:
+                    pf_energy_distance_batch = torch.stack(pf_energy_distance_list).nanmean(0)
+                else:
+                    pf_energy_distance_batch = torch.full(
+                        (B, len(pf_energy_distance_groups)),
+                        float("nan"),
+                        device=args.device,
+                        dtype=torch.float32,
+                    )
+                all_results['pf_energy_distance'] = torch.cat(
+                    (
+                        all_results['pf_energy_distance'],
+                        pf_energy_distance_batch,
+                    )
+                )
+
             # Build observation tensor for plotting (unchanged)
             observations = _build_observation_plot_tensor(args, batch_v, obs_y_list)
             if plot_figures and plot_mode == "global":
@@ -4801,11 +5180,16 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
         )
 
     final_metrics = {}
+    if args.pf_verification:
+        reference_versions = {entry.get("pf_weight_version") for entry in cached_pf_data}
+        final_metrics["pf_reference"] = {
+            "weight_version": next(iter(reference_versions)) if len(reference_versions) == 1 else "mixed",
+            "archived_reference": None in reference_versions,
+            "verification_seed": getattr(args, "pf_verification_seed", 42),
+        }
     if all_results['rrmse'].numel() == 0:
         metrics_keys = ['mean_rmse', 'std_rmse', 'mean_rrmse', 'std_rrmse',
                         'mean_rrmse_step', 'std_rrmse_step', 'mean_rrmse_traj', 'std_rrmse_traj',
-                        'mean_rmv', 'std_rmv', 'mean_spread_error_ratio', 'std_spread_error_ratio',
-                        'mean_spread_error_ratio_minus_1', 'std_spread_error_ratio_minus_1',
                         'mean_es1', 'std_es1', 'mean_res1', 'std_res1',
                         'mean_res1_step', 'std_res1_step', 'mean_res1_traj', 'std_res1_traj',
                         'mean_pf_sed', 'std_pf_sed',
@@ -4820,8 +5204,6 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
         if not valid_B_mask.any():
             metrics_keys = ['mean_rmse', 'std_rmse', 'mean_rrmse', 'std_rrmse',
                             'mean_rrmse_step', 'std_rrmse_step', 'mean_rrmse_traj', 'std_rrmse_traj',
-                            'mean_rmv', 'std_rmv', 'mean_spread_error_ratio', 'std_spread_error_ratio',
-                            'mean_spread_error_ratio_minus_1', 'std_spread_error_ratio_minus_1',
                             'mean_es1', 'std_es1', 'mean_res1', 'std_res1',
                             'mean_res1_step', 'std_res1_step', 'mean_res1_traj', 'std_res1_traj',
                             'mean_pf_sed', 'std_pf_sed',
@@ -4831,13 +5213,6 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
             final_metrics['no_nan_percent'] = 0.0
         else:
             final_metrics['mean_rmse'], final_metrics['std_rmse'] = get_mean_std(all_results['rmse'][valid_B_mask])
-            final_metrics['mean_rmv'], final_metrics['std_rmv'] = get_mean_std(all_results['rmv'][valid_B_mask])
-            final_metrics['mean_spread_error_ratio'], final_metrics['std_spread_error_ratio'] = get_mean_std(
-                all_results['spread_error_ratio'][valid_B_mask]
-            )
-            final_metrics['mean_spread_error_ratio_minus_1'], final_metrics['std_spread_error_ratio_minus_1'] = get_mean_std(
-                all_results['spread_error_ratio_minus_1'][valid_B_mask]
-            )
             final_metrics['mean_es1'], final_metrics['std_es1'] = get_mean_std(all_results['es1'][valid_B_mask])
             final_metrics['no_nan_percent'] = torch.sum(valid_B_mask).float() / all_results['rrmse'].numel() * 100.0
             if args.pf_verification:
@@ -4849,13 +5224,19 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
     # Keep PF-SED masking consistent with RMSE masking:
     # if valid_B_mask exists (even if all False), pass it through so summaries become NaN.
     valid_mask_for_pf = valid_B_mask if ('valid_B_mask' in locals()) else None
+    final_metrics['mean_vs'], final_metrics['std_vs'] = _get_masked_traj_metric_mean_std(
+        all_results['vs'], valid_mask_for_pf
+    )
     _add_relative_metric_summary_metrics(final_metrics, all_results, valid_mask_for_pf, metric_key='rrmse')
     _add_relative_metric_summary_metrics(final_metrics, all_results, valid_mask_for_pf, metric_key='res1')
     _add_pf_sed_summary_metrics(final_metrics, all_results, valid_mask_for_pf)
-    final_metrics['mean_ser'] = final_metrics.get('mean_spread_error_ratio', float('nan'))
-    final_metrics['std_ser'] = final_metrics.get('std_spread_error_ratio', float('nan'))
-    final_metrics['mean_ser_minus_1'] = final_metrics.get('mean_spread_error_ratio_minus_1', float('nan'))
-    final_metrics['std_ser_minus_1'] = final_metrics.get('std_spread_error_ratio_minus_1', float('nan'))
+    _add_pf_energy_distance_summary_metrics(
+        final_metrics,
+        all_results,
+        valid_mask_for_pf,
+        enabled=pf_energy_distance_enabled,
+        group_indices=pf_energy_distance_groups,
+    )
 
     snr_values = all_results['snr_var']
     finite_snr_mask = torch.isfinite(snr_values)
@@ -4865,29 +5246,41 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
         final_metrics['mean_snr_var'] = float('nan')
         final_metrics['std_snr_var'] = float('nan')
 
-    if rank_total_samples > 0:
-        rank_probs = rank_counts_total.to(torch.float64) / float(rank_total_samples)
-        rank_freq_var, rank_freq_var_by_projection = _finalize_normalized_rank_freq_var(
-            rank_counts_by_projection_total=rank_counts_by_projection_total,
-            rank_projection_sample_counts_total=rank_projection_sample_counts_total,
-            ensemble_size=int(args.N),
+    if torch.any(rank_sample_counts_total_by_dim > 0):
+        rank_stats_total = summarize_rank_histogram_counts_by_dim(
+            rank_counts_total,
+            rank_sample_counts_total_by_dim,
         )
-
-        final_metrics['rank_hist_counts'] = rank_counts_total.tolist()
-        final_metrics['rank_hist_probs'] = rank_probs.to(torch.float32).tolist()
-        final_metrics['rank_total_samples'] = int(rank_total_samples)
-        final_metrics['rank_num_projections'] = int(rank_num_projections)
-        final_metrics['rank_projection_sample_counts'] = rank_projection_sample_counts_total.tolist()
-        final_metrics['rank_freq_var_by_projection'] = rank_freq_var_by_projection
-        final_metrics['rank_freq_var'] = rank_freq_var
+        final_metrics['rank_hist_counts'] = rank_stats_total['counts'].tolist()
+        final_metrics['rank_hist_probs'] = rank_stats_total['probabilities'].tolist()
+        final_metrics['rank_total_samples'] = int(rank_stats_total['total_samples'])
+        final_metrics['rank_num_state_dims'] = int(rank_stats_total['num_state_dims'])
+        final_metrics['rank_freq_var'] = float(rank_stats_total['freq_var'])
+        final_metrics['rank_freq_var_by_dim'] = rank_stats_total['freq_var_by_dim'].tolist()
     else:
         final_metrics['rank_hist_counts'] = [0 for _ in range(int(args.N) + 1)]
         final_metrics['rank_hist_probs'] = [float('nan') for _ in range(int(args.N) + 1)]
         final_metrics['rank_total_samples'] = 0
-        final_metrics['rank_num_projections'] = int(rank_num_projections)
-        final_metrics['rank_projection_sample_counts'] = [0 for _ in range(int(rank_num_projections))]
-        final_metrics['rank_freq_var_by_projection'] = [float('nan') for _ in range(int(rank_num_projections))]
+        final_metrics['rank_num_state_dims'] = int(rank_state_dim)
         final_metrics['rank_freq_var'] = float('nan')
+        final_metrics['rank_freq_var_by_dim'] = [float('nan') for _ in range(int(rank_state_dim))]
+
+    final_metrics['metric_geometry'] = (
+        'unit_circle_chordal' if metric_dataset == 'doubling1d' else 'euclidean'
+    )
+    final_metrics['metric_geometry_version'] = 2
+    final_metrics['pf_sed_geometry'] = (
+        'unit_circle_chordal_quantile_ed' if metric_dataset == 'doubling1d'
+        else 'projected_quantile_ed'
+    )
+    final_metrics['pf_sed_geometry_version'] = 2
+
+    _add_rank_trajectory_summary_metrics(
+        final_metrics,
+        rank_counts_by_traj_dim_batches,
+        rank_sample_counts_by_traj_dim_batches,
+        valid_mask_for_pf,
+    )
 
     # ---- NEW: compute timing stats and attach to final_metrics ----
     # We compute (1) per-step mean/std and (2) trajectory-weighted mean/std.
@@ -4923,183 +5316,78 @@ def test_ClassicFilter(loader, args, infl=1, H_info=None, plot_figures=True, fig
 
 
 def train_model_v2(epoch, loader, model_list, optimizer, scheduler, args):
-    """
-    Function to train the model for one epoch (V2 with linear dynamics).
-
-    Args:
-        epoch (int): The current epoch number.
-        loader (DataLoader): The data loader for training data.
-        model_list (list): A list of models to be trained.
-        optimizer (Optimizer): The optimizer for updating model weights.
-        scheduler (Scheduler): The learning rate scheduler.
-        args (Namespace): A namespace containing all arguments/hyperparameters.
-
-    Returns:
-        float: The average loss for the epoch.
-    """
-    model, infl_model, local_model, st_model1, st_model2 = model_list
-    N = args.N
+    """Train the linear experiment with the same posterior objective and TBPTT."""
+    loss_name = _get_training_loss(args)
+    if args.dataset != "linear":
+        raise NotImplementedError(f"Dataset {args.dataset} not implemented.")
     losses = AverageMeter()
     batch_time = AverageMeter()
-    
-    # --- Model and Observation Operator ---
-    if args.dataset == "linear":
-        forward_fun = lambda x, A: torch.bmm(x, A.transpose(-1,-2))
-    else:
-        raise NotImplementedError(f"Dataset {args.dataset} not implemented.")
-    H_fun = lambda x, H: torch.bmm(x, H.transpose(-1,-2))
+    forward_fun = lambda x, A: torch.bmm(x, A.transpose(-1, -2))
+    H_fun = lambda x, H: torch.bmm(x, H.transpose(-1, -2))
     _setup_mixed_precision(args)
-    
-    # --- Set Models to Train Mode ---
-    model.train()
-    if hasattr(infl_model, 'train'): infl_model.train()
-    if hasattr(local_model, 'train'): local_model.train()
-    if hasattr(st_model1, 'train'): st_model1.train()
-    if hasattr(st_model2, 'train'): st_model2.train()
-
     all_trainable_params = []
-    for m_ in [model, infl_model, local_model, st_model1, st_model2]:
-        if hasattr(m_, 'parameters') and not isinstance(m_, NaiveNetwork):
-            all_trainable_params.extend(list(filter(lambda p: p.requires_grad, m_.parameters())))
+    for module in model_list:
+        module.train()
+        all_trainable_params.extend(parameter for parameter in module.parameters() if parameter.requires_grad)
 
-    num_batches_all_nan = 0
-
-    # --- Batch Loop ---
+    num_empty_batches = 0
     for batch_ind, batch_info in enumerate(loader):
         t_start = time.time()
-        
-        m, A, C, H, sigma_v, sigma_y = (batch_info['m'], batch_info['A'], batch_info['C'], 
-                                        batch_info['H'], batch_info['sigma_v'].squeeze(), 
+        m, A, C, H, sigma_v, sigma_y = (batch_info['m'], batch_info['A'], batch_info['C'],
+                                        batch_info['H'], batch_info['sigma_v'].squeeze(),
                                         batch_info['sigma_y'].squeeze())
-        m, A, C, H, sigma_v, sigma_y = (m.to(args.device), A.to(args.device), C.to(args.device), 
-                                        H.to(args.device), sigma_v.to(args.device), sigma_y.to(args.device))
-        
-        current_actual_batch_size = m.shape[0]
-        D, D_obs = args.ori_dim, args.obs_dim
+        m, A, C, H, sigma_v, sigma_y = (value.to(args.device) for value in (m, A, C, H, sigma_v, sigma_y))
+        batch_size = m.shape[0]
         optimizer.zero_grad()
-        loss_for_backward = None
-        
+        average_loss = None
+        valid_count = 0
+        end_ind_t = args.train_steps - 1
+
         with _autocast_context(args):
-            # --- Initialize States and Noise Covariances ---
-            ens_v_a = m.unsqueeze(1).repeat(1, N, 1) + torch.bmm(torch.randn_like(m.unsqueeze(1).repeat(1, N, 1)), C.transpose(-1,-2))
+            ens_v_a = m.unsqueeze(1).repeat(1, args.N, 1)
+            ens_v_a = ens_v_a + torch.bmm(torch.randn_like(ens_v_a), C.transpose(-1, -2))
             gt_v_a = m.unsqueeze(1)
-            Q = (sigma_v.view(current_actual_batch_size, 1, 1) ** 2) * torch.eye(D, device=args.device).unsqueeze(0)
-            R = (sigma_y.view(current_actual_batch_size, 1, 1) ** 2) * torch.eye(D_obs, device=args.device).unsqueeze(0)
+            Q = (sigma_v.view(batch_size, 1, 1) ** 2) * torch.eye(args.ori_dim, device=args.device).unsqueeze(0)
+            R = (sigma_y.view(batch_size, 1, 1) ** 2) * torch.eye(args.obs_dim, device=args.device).unsqueeze(0)
+            objective = _PosteriorLossAccumulator(args, loss_name)
 
-            # --- Initialize variables for loss calculation ---
-            accumulated_loss_for_batch_load = 0.0
-            num_valid_loss_contributions = 0
-            running_valid_count_t = torch.zeros((), device=args.device, dtype=torch.long) if args.running_loss else None
-            collected_ens_v_a = [] if not args.running_loss else None
-            collected_gt_v_a = [] if not args.running_loss else None
-
-            end_ind_t = min(epoch + 1, args.train_steps - 1) if args.loss_warm_up else args.train_steps - 1
-            
-            if end_ind_t <= 0:
-                if (batch_ind + 1) % args.print_batch == 0:
-                    print(f'Training epoch : [{epoch}][{batch_ind + 1}/{len(loader)}]\t'
-                          f'Skipped batch due to end_ind_t <=0 (Warm-up)')
-                batch_time.update(time.time() - t_start)
-                continue
-
-            # ======================= [UNIFIED TIME-STEP LOOP] =======================
             for i in range(end_ind_t):
-                # --- Common Forecast and Analysis Step ---
+                # Keep all four noise draws in their historical order.
                 gt_v_a = forward_fun(gt_v_a, A) + torch.bmm(torch.randn_like(gt_v_a), Q.sqrt())
                 obs_y = H_fun(gt_v_a, H) + torch.bmm(torch.randn_like(H_fun(gt_v_a, H)), R.sqrt())
                 ens_v_f = forward_fun(ens_v_a, A) + torch.bmm(torch.randn_like(ens_v_a), Q.sqrt())
                 hv = H_fun(ens_v_f, H)
                 r_noise = mean0(torch.bmm(torch.randn_like(hv), R.sqrt()))
-                ens_i_innov = obs_y - hv - r_noise
-                mean_hv = torch.mean(hv, dim=1, keepdim=True)
-                mean_ens_v_f = torch.mean(ens_v_f, dim=1, keepdim=True)
-
-                current_analyzed_ens_v_a, _ = _process_analysis_step(
+                ens_v_a, _ = _process_analysis_step(
                     args, model_list, ens_v_f, hv, obs_y,
-                    ens_i_innov, mean_ens_v_f, mean_hv, sigma_y=sigma_y,
+                    obs_y - hv - r_noise,
+                    ens_v_f.mean(dim=1, keepdim=True), hv.mean(dim=1, keepdim=True), sigma_y=sigma_y,
                 )
-                
-                # --- Strategy-Dependent Action inside the loop ---
-                if args.running_loss:
-                    if (i + 1) > args.ignore_first:
-                        ens_tensor_step = current_analyzed_ens_v_a.unsqueeze(0)
-                        batch_v_step = gt_v_a.squeeze(1).unsqueeze(0)
-                        valid_B_mask_this_step = ~torch.isnan(ens_tensor_step).any(dim=(0, 2, 3)).squeeze(0)
-
-                        if valid_B_mask_this_step.any():
-                            step_loss = sum(compute_loss(
-                                ens_tensor=ens_tensor_step, batch_v=batch_v_step, loss_type=lt, ignore_first=0, end_ind=None,
-                                valid_B_mask=valid_B_mask_this_step.unsqueeze(0), norm_p=args.es_p,
-                                return_sum=True) for lt in args.loss_type)
-                            
-                            accumulated_loss_for_batch_load += step_loss
-                            running_valid_count_t += torch.sum(valid_B_mask_this_step)
-                else: # Trajectory loss: collect tensors
-                    collected_ens_v_a.append(current_analyzed_ens_v_a)
-                    collected_gt_v_a.append(gt_v_a)
-                
-                # --- Common State Update and Detach Logic ---
-                ens_v_a = current_analyzed_ens_v_a
-                if epoch <= args.detach_training_epoch and args.detach_steps > 0 and (i + 1) % args.detach_steps == 0 and (i + 1) < end_ind_t:
+                objective.append(ens_v_a, gt_v_a.squeeze(1))
+                if args.detach_steps > 0 and (i + 1) % args.detach_steps == 0 and (i + 1) < end_ind_t:
                     ens_v_a = ens_v_a.detach()
-            
-            # ======================= [POST-LOOP BACKPROPAGATION] =======================
-            if args.running_loss:
-                num_valid_loss_contributions = int(running_valid_count_t.item())
-                if num_valid_loss_contributions > 0:
-                    average_loss = accumulated_loss_for_batch_load / running_valid_count_t.to(accumulated_loss_for_batch_load.dtype)
-                    loss_for_backward = average_loss
-                    losses.update(average_loss.detach().item(), num_valid_loss_contributions)
-                else:
-                    num_batches_all_nan += 1
-            else: # Trajectory loss
-                if len(collected_ens_v_a) > args.ignore_first:
-                    ens_tensor = torch.stack(collected_ens_v_a, dim=0)[args.ignore_first:]
-                    batch_v = torch.stack(collected_gt_v_a, dim=0).squeeze(2)[args.ignore_first:]
-                    
-                    if ens_tensor.shape[0] > 0:
-                        valid_B_mask = ~torch.isnan(ens_tensor).any(dim=(2, 3))
-                        num_valid_loss_contributions = torch.sum(valid_B_mask).item()
 
-                        if num_valid_loss_contributions > 0:
-                            normalize_val = None
-                            total_loss = sum(compute_loss(
-                                ens_tensor=ens_tensor, batch_v=batch_v, loss_type=lt, ignore_first=0, end_ind=None,
-                                valid_B_mask=valid_B_mask, norm_p=args.es_p, return_sum=True,
-                                normalize_val=normalize_val,
-                            ) for lt in args.loss_type)
-                            
-                            average_loss = total_loss / num_valid_loss_contributions
-                            loss_for_backward = average_loss
-                            losses.update(average_loss.item(), num_valid_loss_contributions)
-                        else:
-                            num_batches_all_nan += 1
-                    else:
-                        num_batches_all_nan += 1
-                else:
-                    num_batches_all_nan += 1
-        if loss_for_backward is not None:
-            _backward_and_step(loss_for_backward, optimizer, all_trainable_params, args)
+            average_loss, valid_count = objective.finish()
 
-        # --- Common Logging and Timing ---
+        if average_loss is not None:
+            losses.update(average_loss.detach().item(), valid_count)
+            _backward_and_step(average_loss, optimizer, all_trainable_params, args)
+        else:
+            num_empty_batches += 1
+
         batch_time.update(time.time() - t_start)
-        total_possible_contributions = current_actual_batch_size * max(0, end_ind_t - args.ignore_first)
-        current_no_nan_percentage = (num_valid_loss_contributions / total_possible_contributions * 100) if total_possible_contributions > 0 else 100.0
-
+        total_possible = batch_size * max(0, end_ind_t - args.ignore_first)
+        valid_percent = valid_count / total_possible * 100 if total_possible > 0 else 100.0
         if (batch_ind + 1) % args.print_batch == 0:
             print(f'Training epoch : [{epoch}][{batch_ind + 1}/{len(loader)}]\t'
                   f'Batch time {batch_time.val:.3f} (Avg: {batch_time.avg:.3f})\t'
                   f'Loss {losses.val:.3f} (Avg: {losses.avg:.3f})\t'
-                  f'LR: {optimizer.param_groups[0]["lr"]:.2e}\t'
-                  f'No NAN % (batch): {current_no_nan_percentage:.2f}%')
+                  f'LR: {optimizer.param_groups[0]["lr"]:.2e}\tValid %: {valid_percent:.2f}%')
 
-    if num_batches_all_nan == len(loader) and len(loader) > 0:
-        print(f"Warning: All {len(loader)} batches in epoch {epoch} resulted in NaN or no valid loss.")
-        if losses.count == 0:
-            return float('nan')
-
+    if num_empty_batches == len(loader) and len(loader) > 0:
+        print(f"Warning: all batches in epoch {epoch} have no valid posterior loss samples.")
     scheduler.step()
-    return losses.avg
+    return losses.avg if losses.count > 0 else float('nan')
 
 # Helper function to compute batch-wise covariance
 def get_ens_cov(ens_v):
@@ -5117,165 +5405,6 @@ def get_ens_cov(ens_v):
     return cov
 
 
-def _batched_isotropic_std_from_cov(
-    cov: torch.Tensor,
-    atol: float = 1e-6,
-    rtol: float = 1e-4,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Detect whether each covariance matrix is isotropic, i.e. sigma^2 I.
-
-    Returns:
-        sigma: [B] isotropic standard deviation estimated from the diagonal mean.
-        is_isotropic: [B] boolean mask.
-    """
-    if cov.ndim != 3 or cov.shape[-1] != cov.shape[-2]:
-        raise ValueError(f"cov must have shape [B, D, D], got {tuple(cov.shape)}.")
-
-    cov_sym = 0.5 * (cov + cov.transpose(-1, -2))
-    batch_size, dim, _ = cov_sym.shape
-    diag = torch.diagonal(cov_sym, dim1=-2, dim2=-1)
-    sigma_sq = torch.clamp(diag.mean(dim=-1), min=0.0)
-
-    eye = torch.eye(dim, device=cov.device, dtype=cov.dtype).unsqueeze(0)
-    target = sigma_sq.view(batch_size, 1, 1) * eye
-    diff_max = torch.amax(torch.abs(cov_sym - target), dim=(-2, -1))
-    target_scale = torch.amax(torch.abs(target), dim=(-2, -1))
-    tol = atol + rtol * torch.maximum(target_scale, torch.ones_like(target_scale))
-    is_isotropic = diff_max <= tol
-    sigma = torch.sqrt(sigma_sq)
-    return sigma, is_isotropic
-
-
-def _sample_batched_gaussian(
-    mean: torch.Tensor,
-    cov: torch.Tensor,
-    num_samples: int,
-    generator: Optional[torch.Generator] = None,
-) -> torch.Tensor:
-    """Sample from a batch of multivariate Gaussians with shape [B, M, D]."""
-    if mean.ndim != 2:
-        raise ValueError(f"mean must have shape [B, D], got {tuple(mean.shape)}.")
-    if cov.ndim != 3 or cov.shape[0] != mean.shape[0] or cov.shape[-1] != mean.shape[-1]:
-        raise ValueError(
-            f"cov must have shape [B, D, D] matching mean; got mean={tuple(mean.shape)}, cov={tuple(cov.shape)}."
-        )
-
-    cov_sym = 0.5 * (cov + cov.transpose(-1, -2))
-    batch_size, dim = mean.shape
-    eye = torch.eye(dim, device=cov.device, dtype=cov.dtype).unsqueeze(0)
-
-    chol = None
-    for jitter in (0.0, 1e-8, 1e-6, 1e-4):
-        try:
-            chol = torch.linalg.cholesky(cov_sym + jitter * eye)
-            break
-        except RuntimeError:
-            continue
-
-    if chol is None:
-        eigvals, eigvecs = torch.linalg.eigh(cov_sym)
-        chol = eigvecs @ torch.diag_embed(torch.sqrt(torch.clamp(eigvals, min=1e-8)))
-
-    noise = torch.randn(
-        batch_size,
-        int(num_samples),
-        dim,
-        generator=generator,
-        device="cpu",
-        dtype=torch.float32,
-    ).to(device=mean.device, dtype=mean.dtype)
-    return mean.unsqueeze(1) + torch.matmul(noise, chol.transpose(-1, -2))
-
-
-def _compute_particle_gaussian_energy_distance(
-    particles: torch.Tensor,
-    gaussian_mean: torch.Tensor,
-    gaussian_cov: torch.Tensor,
-    mc_samples: int = 256,
-    isotropic_atol: float = 1e-6,
-    isotropic_rtol: float = 1e-4,
-    mc_generator: Optional[torch.Generator] = None,
-) -> torch.Tensor:
-    """
-    Compute the energy distance between particles and a Gaussian reference.
-
-    Uses the closed-form isotropic Gaussian expression when cov = sigma^2 I.
-    Falls back to a deterministic Monte Carlo estimate for general covariances.
-    """
-    if particles.ndim != 3:
-        raise ValueError(f"particles must have shape [B, N, D], got {tuple(particles.shape)}.")
-    if gaussian_mean.ndim == 3 and gaussian_mean.shape[1] == 1:
-        gaussian_mean = gaussian_mean.squeeze(1)
-    if gaussian_mean.ndim != 2:
-        raise ValueError(f"gaussian_mean must have shape [B, D], got {tuple(gaussian_mean.shape)}.")
-    if gaussian_cov.ndim != 3:
-        raise ValueError(f"gaussian_cov must have shape [B, D, D], got {tuple(gaussian_cov.shape)}.")
-
-    batch_size, _, dim = particles.shape
-    if gaussian_mean.shape != (batch_size, dim):
-        raise ValueError(
-            f"gaussian_mean must match particles batch/state dims; got mean={tuple(gaussian_mean.shape)}, "
-            f"particles={tuple(particles.shape)}."
-        )
-    if gaussian_cov.shape != (batch_size, dim, dim):
-        raise ValueError(
-            f"gaussian_cov must match particles batch/state dims; got cov={tuple(gaussian_cov.shape)}, "
-            f"particles={tuple(particles.shape)}."
-        )
-
-    particle_pair_term = torch.cdist(particles, particles).mean(dim=(1, 2))
-    cross_expectation = torch.empty(batch_size, device=particles.device, dtype=particles.dtype)
-    gaussian_self_expectation = torch.empty(batch_size, device=particles.device, dtype=particles.dtype)
-
-    sigma, iso_mask = _batched_isotropic_std_from_cov(
-        gaussian_cov,
-        atol=isotropic_atol,
-        rtol=isotropic_rtol,
-    )
-
-    if iso_mask.any():
-        idx = torch.nonzero(iso_mask, as_tuple=False).squeeze(-1)
-        particles_iso = particles.index_select(0, idx)
-        mean_iso = gaussian_mean.index_select(0, idx)
-        sigma_iso = sigma.index_select(0, idx)
-
-        delta_sq = torch.sum((particles_iso - mean_iso.unsqueeze(1)) ** 2, dim=-1)
-        delta_sq_np = delta_sq.detach().cpu().numpy().astype(np.float64)
-        sigma_np = np.maximum(sigma_iso.detach().cpu().numpy().astype(np.float64), 1e-12)
-        gamma_ratio = float(np.exp(gammaln((dim + 1) / 2.0) - gammaln(dim / 2.0)))
-        hypergeom_arg = -delta_sq_np / (2.0 * (sigma_np[:, None] ** 2))
-        cross_np = (
-            sigma_np[:, None]
-            * math.sqrt(2.0)
-            * gamma_ratio
-            * hyp1f1(-0.5, dim / 2.0, hypergeom_arg)
-        )
-        cross_np = np.real_if_close(cross_np)
-        self_np = 2.0 * sigma_np * gamma_ratio
-
-        cross_iso = torch.as_tensor(cross_np, device=particles.device, dtype=particles.dtype).mean(dim=1)
-        self_iso = torch.as_tensor(self_np, device=particles.device, dtype=particles.dtype)
-        cross_expectation.index_copy_(0, idx, cross_iso)
-        gaussian_self_expectation.index_copy_(0, idx, self_iso)
-
-    non_iso_mask = ~iso_mask
-    if non_iso_mask.any():
-        idx = torch.nonzero(non_iso_mask, as_tuple=False).squeeze(-1)
-        particles_mc = particles.index_select(0, idx)
-        mean_mc = gaussian_mean.index_select(0, idx)
-        cov_mc = gaussian_cov.index_select(0, idx)
-        mc_samples = max(2, int(mc_samples))
-        sample_y = _sample_batched_gaussian(mean_mc, cov_mc, mc_samples, generator=mc_generator)
-        sample_y_prime = _sample_batched_gaussian(mean_mc, cov_mc, mc_samples, generator=mc_generator)
-        cross_mc = torch.cdist(particles_mc, sample_y).mean(dim=(1, 2))
-        self_mc = torch.cdist(sample_y, sample_y_prime).mean(dim=(1, 2))
-        cross_expectation.index_copy_(0, idx, cross_mc)
-        gaussian_self_expectation.index_copy_(0, idx, self_mc)
-
-    ed_sq = 2.0 * cross_expectation - particle_pair_term - gaussian_self_expectation
-    return torch.sqrt(torch.clamp(ed_sq, min=0.0))
-
 def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example_fig_v2', save_pdf=False, infl=1, loc_radius=None):
     """
     Tests the data assimilation models on a linear dataset.
@@ -5289,9 +5418,6 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
     forward_fun = lambda x, A: torch.bmm(x, A.transpose(-1, -2))
     H_fun = lambda x, H: torch.bmm(x, H.transpose(-1, -2))
     test_noise_gen = get_test_noise_generator(args)
-    ed_metric_gen = torch.Generator(device='cpu')
-    ed_metric_gen.manual_seed(int(getattr(args, 'seed', 0) or 0) + 1729)
-    ed_mc_samples = int(getattr(args, 'linear_ed_mc_samples', 256))
 
     if plot_figures:
         fig_name = _resolve_test_figure_prefix(
@@ -5310,16 +5436,15 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
     # --- Initialize Result Tensors for All Batches---
     all_results = {
         'rmse': torch.empty(0, device=args.device),
-        'rmv': torch.empty(0, device=args.device), # Using RMV for spread
         'rrmse': torch.empty(0, device=args.device),
         'es1': torch.empty(0, device=args.device),
+        'vs': torch.empty(0, device=args.device),
         'res1': torch.empty(0, device=args.device),
         'snr_var': torch.empty(0, device=args.device),
         'mean_diff': torch.empty(0, device=args.device),
         'cov_diff': torch.empty(0, device=args.device),
         'rcov_diff': torch.empty(0, device=args.device),
         'w2_diff': torch.empty(0, device=args.device),
-        'ed_diff': torch.empty(0, device=args.device),
     }
     loc_tensor_all_batches = None
 
@@ -5327,26 +5452,26 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
         min_m_norm, max_m_norm = float('inf'), float('-inf')
         for batch_ind, batch_info in enumerate(loader):
             # --- Unpack Batch Data ---
-            m, A, C, H, sigma_v, sigma_y = (batch_info['m'], batch_info['A'], batch_info['C'], 
-                                            batch_info['H'], batch_info['sigma_v'].squeeze(), 
+            m, A, C, H, sigma_v, sigma_y = (batch_info['m'], batch_info['A'], batch_info['C'],
+                                            batch_info['H'], batch_info['sigma_v'].squeeze(),
                                             batch_info['sigma_y'].squeeze())
-            m, A, C, H, sigma_v, sigma_y = (m.to(args.device), A.to(args.device), C.to(args.device), 
+            m, A, C, H, sigma_v, sigma_y = (m.to(args.device), A.to(args.device), C.to(args.device),
                                             H.to(args.device), sigma_v.to(args.device), sigma_y.to(args.device))
-            
+
             batch_norms = torch.linalg.norm(m, dim=1)
             current_min_norm = batch_norms.min().item()
             current_max_norm = batch_norms.max().item()
             min_m_norm = min(min_m_norm, current_min_norm)
             max_m_norm = max(max_m_norm, current_max_norm)
-            
+
             B, D, D_obs = m.shape[0], args.ori_dim, args.obs_dim
-            
+
             # --- Initialize Ground Truth and Ensemble States ---
             gt_v_a = m.unsqueeze(1)
             kalman_m_a = m.unsqueeze(1)
             # Initial analysis error covariance is the provided C
-            P_a = C @ C.transpose(-1, -2) 
-            
+            P_a = C @ C.transpose(-1, -2)
+
             # Initial ensemble
             ens_v_a = m.unsqueeze(1).repeat(1, N, 1)
             ens_v_a += torch.bmm(torch.randn_like(ens_v_a, device=args.device), C.transpose(-1,-2))
@@ -5359,7 +5484,6 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
             cov_diff_list = []
             rcov_diff_list = []
             w2_diff_list = []
-            ed_diff_list = []
             mean_diff_list = []
             kalman_mean_list = [kalman_m_a.squeeze(1)]
             kalman_cov_list = [P_a]
@@ -5392,18 +5516,18 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
                 ens_v_f = forward_fun(ens_v_a, A)
                 # Add model error (process noise)
                 ens_v_f += torch.bmm(torch.randn_like(ens_v_f), Q.sqrt())
-                
+
                 # --- Prepare for Analysis ---
                 hv = H_fun(ens_v_f, H)
                 r_noise = mean0(torch.bmm(torch.randn_like(hv), R.sqrt()))
                 ens_i_innov = obs_y - hv - r_noise
                 mean_hv = torch.mean(hv, dim=1, keepdim=True)
                 mean_ens_v_f = torch.mean(ens_v_f, dim=1, keepdim=True)
-                
+
                 # --- Analysis Step (Refactored) ---
                 ens_v_a, loc_nn_output = _process_analysis_step(
                     args, model_list, ens_v_f, hv, obs_y, ens_i_innov, mean_ens_v_f, mean_hv, sigma_y=sigma_y,
-                    infl=infl, loc_radius=loc_radius, 
+                    infl=infl, loc_radius=loc_radius,
                 )
 
                 # --- Calculate and Store Covariance Difference ---
@@ -5413,22 +5537,14 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
                 cov_diff = torch.norm(P_ens_a - P_a, p='fro', dim=(-2, -1))
                 rcov_diff =  cov_diff / torch.norm(P_a, p='fro', dim=(-2, -1))
                 w2_diff = wasserstein2_multivariate_gaussian(mean_true=kalman_m_a.squeeze(1), cov_true=P_a, mean_sample=ens_mean_a, cov_sample=P_ens_a)
-                ed_diff = _compute_particle_gaussian_energy_distance(
-                    particles=ens_v_a,
-                    gaussian_mean=kalman_m_a.squeeze(1),
-                    gaussian_cov=P_a,
-                    mc_samples=ed_mc_samples,
-                    mc_generator=ed_metric_gen,
-                )
                 mean_diff_list.append(mean_diff)
                 cov_diff_list.append(cov_diff)
                 rcov_diff_list.append(rcov_diff)
                 w2_diff_list.append(w2_diff)
-                ed_diff_list.append(ed_diff)
-                
+
                 if loc_nn_output is not None:
                     loc_records.append(loc_nn_output)
-                
+
                 # --- Store results for this step ---
                 ens_list.append(ens_v_a)
                 gt_list.append(gt_v_a.squeeze(1))
@@ -5436,7 +5552,7 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
                 kalman_cov_list.append(P_a)
                 method_mean_list.append(ens_mean_a)
                 method_cov_list.append(P_ens_a)
-            
+
             # --- Process and Store Batch Results ---
             ens_tensor = torch.stack(ens_list, dim=0)
             gt_tensor = torch.stack(gt_list, dim=0)
@@ -5448,49 +5564,55 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
             # SNR_var per trajectory using clean observations h(v_j) = H v_j.
             h_tensor = torch.einsum('tbd,bod->tbo', gt_tensor, H)
             snr_var_batch = _compute_traj_snr_var_from_hvalues(h_tensor, sigma_y)
-            
+
             # --- Metric Calculation for the Batch ---
             # Note: We compute mean over time steps (dim=0) first, then over batch items
             rmse_val = torch.sqrt(torch.mean((ens_tensor.mean(dim=2) - gt_tensor) ** 2, dim=-1)).mean(dim=0)
             rms_val = torch.sqrt(torch.mean(gt_tensor ** 2, dim=-1)).mean(dim=0)
             rrmse_val = rmse_val / rms_val
-            rmv_val = torch.sqrt(torch.mean((ens_tensor - gt_tensor.unsqueeze(2))**2, dim=(2,-1))).mean(dim=0)
-            es1_val = torch.mean(compute_es(ens_states=ens_tensor, true_states=gt_tensor, norm_p=1), dim=0)
-            res1_val = es1_val / torch.mean(torch.norm(gt_tensor, p=2, dim=-1), dim=0)
-            
+            es1_val = torch.mean(compute_es(ens_states=ens_tensor, true_states=gt_tensor, norm_p=1, geometry="circle" if getattr(args, "dataset", None) == "doubling1d" else None), dim=0)
+            vs_val = torch.mean(
+                compute_variogram_score(
+                    ens_states=ens_tensor,
+                    true_states=gt_tensor,
+                    p=getattr(args, "vs_p", 1.0),
+                ),
+                dim=0,
+            )
+            res1_val = es1_val / _energy_score_reference_norm(
+                gt_tensor, dataset=getattr(args, "dataset", None),
+            ).mean(dim=0)
+
             mean_diff_tensor = torch.stack(mean_diff_list, dim=0)
             cov_diff_tensor = torch.stack(cov_diff_list, dim=0)
             rcov_diff_tensor = torch.stack(rcov_diff_list, dim=0)
             w2_diff_tensor = torch.stack(w2_diff_list, dim=0)
-            ed_diff_tensor = torch.stack(ed_diff_list, dim=0)
             mean_diff_val = mean_diff_tensor.mean(dim=0)
             cov_diff_val = cov_diff_tensor.mean(dim=0)
             rcov_diff_val = rcov_diff_tensor.mean(dim=0)
             w2_diff_val = w2_diff_tensor.mean(dim=0)
-            ed_diff_val = ed_diff_tensor.mean(dim=0)
 
             # --- Aggregate Results ---
             all_results['rmse'] = torch.cat((all_results['rmse'], rmse_val))
-            all_results['rmv'] = torch.cat((all_results['rmv'], rmv_val))
             all_results['rrmse'] = torch.cat((all_results['rrmse'], rrmse_val))
             all_results['es1'] = torch.cat((all_results['es1'], es1_val))
+            all_results['vs'] = torch.cat((all_results['vs'], vs_val))
             all_results['res1'] = torch.cat((all_results['res1'], res1_val))
             all_results['snr_var'] = torch.cat((all_results['snr_var'], snr_var_batch))
             all_results['mean_diff'] = torch.cat((all_results['mean_diff'], mean_diff_val))
             all_results['cov_diff'] = torch.cat((all_results['cov_diff'], cov_diff_val))
             all_results['rcov_diff'] = torch.cat((all_results['rcov_diff'], rcov_diff_val))
             all_results['w2_diff'] = torch.cat((all_results['w2_diff'], w2_diff_val))
-            all_results['ed_diff'] = torch.cat((all_results['ed_diff'], ed_diff_val))
-            
+
             # Handle localization tensor if it exists
-            if args.v != "EtE" and not args.no_localization and loc_records:
+            if args.v == "CorrTerms" and not args.no_localization and loc_records:
                 current_loc_tensor = torch.stack(loc_records).unsqueeze(0) # Add batch dim
                 if loc_tensor_all_batches is None:
                     loc_tensor_all_batches = current_loc_tensor
                 else:
                     loc_tensor_all_batches = torch.cat((loc_tensor_all_batches, current_loc_tensor), dim=0)
-                    
-        if plot_figures: 
+
+        if plot_figures:
             # Reuse test_plot_index policy to choose one trajectory.
             nan_per_step = torch.isnan(ens_tensor).any(dim=(2, 3))
             nan_counts = nan_per_step.sum(dim=0)
@@ -5533,35 +5655,35 @@ def test_model_v2(loader, model_list, args, plot_figures=True, fig_name='example
 
     # --- Final Metrics Calculation ---
     final_metrics = {}
-    
+
     # Check for NaN values in a reference metric (e.g., rrmse)
     nan_mask = torch.isnan(all_results['rrmse'])
     valid_B_mask = ~nan_mask
-    
+
     if not valid_B_mask.any():
          # Return NaNs if all results are invalid
-        metrics_keys = ['mean_rmse', 'std_rmse', 'mean_rmv', 'std_rmv', 
-                        'mean_rrmse', 'std_rrmse', 'mean_es1', 'std_es1',
+        metrics_keys = ['mean_rmse', 'std_rmse', 'mean_rrmse', 'std_rrmse', 'mean_es1', 'std_es1',
                         'mean_res1', 'std_res1', 'mean_mean_diff', 'std_mean_diff',
                         'mean_cov_diff', 'std_cov_diff', 'mean_rcov_diff', 'std_rcov_diff',
-                        'mean_w2_diff', 'std_w2_diff', 'mean_ed_diff', 'std_ed_diff',
-                        'min_m_norm', 'max_m_norm']
+                        'mean_w2_diff', 'std_w2_diff', 'min_m_norm', 'max_m_norm']
         final_metrics = {key: float('nan') for key in metrics_keys}
         final_metrics['no_nan_percent'] = 0.0
     else:
         # Calculate mean and std for valid results
         final_metrics['mean_rrmse'], final_metrics['std_rrmse'] = get_mean_std(all_results['rrmse'][valid_B_mask])
         final_metrics['mean_rmse'], final_metrics['std_rmse'] = get_mean_std(all_results['rmse'][valid_B_mask])
-        final_metrics['mean_rmv'], final_metrics['std_rmv'] = get_mean_std(all_results['rmv'][valid_B_mask])
         final_metrics['mean_es1'], final_metrics['std_es1'] = get_mean_std(all_results['es1'][valid_B_mask])
         final_metrics['mean_res1'], final_metrics['std_res1'] = get_mean_std(all_results['res1'][valid_B_mask])
         final_metrics['mean_mean_diff'], final_metrics['std_mean_diff'] = get_mean_std(all_results['mean_diff'][valid_B_mask])
         final_metrics['mean_cov_diff'], final_metrics['std_cov_diff'] = get_mean_std(all_results['cov_diff'][valid_B_mask])
         final_metrics['mean_rcov_diff'], final_metrics['std_rcov_diff'] = get_mean_std(all_results['rcov_diff'][valid_B_mask])
         final_metrics['mean_w2_diff'], final_metrics['std_w2_diff'] = get_mean_std(all_results['w2_diff'][valid_B_mask])
-        final_metrics['mean_ed_diff'], final_metrics['std_ed_diff'] = get_mean_std(all_results['ed_diff'][valid_B_mask])
         final_metrics['min_m_norm'], final_metrics['max_m_norm'] = min_m_norm, max_m_norm
         final_metrics['no_nan_percent'] = torch.sum(valid_B_mask).float() / all_results['rrmse'].numel() * 100.0
+
+    final_metrics['mean_vs'], final_metrics['std_vs'] = _get_masked_traj_metric_mean_std(
+        all_results['vs'], valid_B_mask
+    )
 
     snr_values = all_results['snr_var']
     finite_snr_mask = torch.isfinite(snr_values)
@@ -5592,8 +5714,8 @@ def print_test_results_v2(results):
         _print_mean_std_metric(results, "RRMSE", "mean_rrmse", "std_rrmse", skip_nan=True)
     elif not printed_rrmse_traj:
         _print_mean_std_metric(results, "RRMSE-traj", "mean_rrmse", "std_rrmse", skip_nan=True)
-    _print_mean_std_metric(results, "RMV", "mean_rmv", "std_rmv", skip_nan=True)
     _print_mean_std_metric(results, "ES1", "mean_es1", "std_es1", skip_nan=True)
+    _print_mean_std_metric(results, "VS", "mean_vs", "std_vs", skip_nan=True)
     printed_res1_step = _print_mean_std_metric(results, "RES1-step", "mean_res1_step", "std_res1_step", skip_nan=True)
     printed_res1_traj = _print_mean_std_metric(results, "RES1-traj", "mean_res1_traj", "std_res1_traj", skip_nan=True)
     if not printed_res1_step and not printed_res1_traj:
@@ -5602,18 +5724,17 @@ def print_test_results_v2(results):
         _print_mean_std_metric(results, "RES1-traj", "mean_res1", "std_res1", skip_nan=True)
     _print_mean_std_metric(results, "Mean-Diff", "mean_mean_diff", "std_mean_diff", skip_nan=True)
     _print_mean_std_metric(results, "W2", "mean_w2_diff", "std_w2_diff", skip_nan=True)
-    _print_mean_std_metric(results, "ED", "mean_ed_diff", "std_ed_diff", skip_nan=True)
-        
+
     if 'no_nan_percent' in results and _is_finite_scalar(results['no_nan_percent']):
         print(f"No NAN Percentage: {results['no_nan_percent']:.2f}%")
-        
+
     if _has_finite_metric_values(results, 'min_m_norm', 'max_m_norm'):
         print(f"Min initial norm: {results['min_m_norm']:.2f}, Max initial norm: {results['max_m_norm']:.2f}")
 
     _print_mean_std_metric(results, "SNR_var", "mean_snr_var", "std_snr_var", skip_nan=True)
-    
 
-### test gt uncertainty 
+
+### test gt uncertainty
 def test_linear_sampling_error(loader, args, num_resamples):
     """
     Computes the sampling error of an ensemble in a linear-Gaussian system.
@@ -5639,39 +5760,35 @@ def test_linear_sampling_error(loader, args, num_resamples):
     forward_fun = lambda x, A: torch.bmm(x, A.transpose(-1, -2))
     H_fun = lambda x, H: torch.bmm(x, H.transpose(-1, -2))
     test_noise_gen = get_test_noise_generator(args)
-    ed_metric_gen = torch.Generator(device='cpu')
-    ed_metric_gen.manual_seed(int(getattr(args, 'seed', 0) or 0) + 2718)
-    ed_mc_samples = int(getattr(args, 'linear_ed_mc_samples', 256))
 
     # --- Initialize Result Tensors for All Batches---
     all_results = {
         'rmse': torch.empty(0, device=args.device),
-        'rmv': torch.empty(0, device=args.device),
         'rrmse': torch.empty(0, device=args.device),
         'es1': torch.empty(0, device=args.device),
+        'vs': torch.empty(0, device=args.device),
         'res1': torch.empty(0, device=args.device),
         'w2_diff': torch.empty(0, device=args.device),
-        'ed_diff': torch.empty(0, device=args.device),
     }
 
     with torch.no_grad():
         for batch_ind, batch_info in enumerate(loader):
             # --- Unpack Batch Data ---
-            m, A, C, H, sigma_v, sigma_y = (batch_info['m'], batch_info['A'], batch_info['C'], 
-                                             batch_info['H'], batch_info['sigma_v'].squeeze(), 
+            m, A, C, H, sigma_v, sigma_y = (batch_info['m'], batch_info['A'], batch_info['C'],
+                                             batch_info['H'], batch_info['sigma_v'].squeeze(),
                                              batch_info['sigma_y'].squeeze())
-            m, A, C, H, sigma_v, sigma_y = (m.to(args.device), A.to(args.device), C.to(args.device), 
+            m, A, C, H, sigma_v, sigma_y = (m.to(args.device), A.to(args.device), C.to(args.device),
                                              H.to(args.device), sigma_v.to(args.device), sigma_y.to(args.device))
-            
+
             B = m.shape[0]
-            
+
             # --- Initialize Ground Truth State and Covariance ---
             gt_v_a = m.unsqueeze(1) # Shape: (B, 1, D)
-            P_a = C @ C.transpose(-1, -2) 
-            
+            P_a = C @ C.transpose(-1, -2)
+
             # --- Lists to Store Trajectory-Averaged Data ---
             gt_list = [gt_v_a.squeeze(1)]
-            rmse_list, rmv_list, es1_list, w2_diff_list, ed_diff_list = [], [], [], [], []
+            rmse_list, es1_list, vs_list, w2_diff_list = [], [], [], []
 
             # --- Main Assimilation Loop ---
             for i in range(args.test_steps - 1):
@@ -5679,7 +5796,7 @@ def test_linear_sampling_error(loader, args, num_resamples):
                 # --- Ground Truth Evolution (Kalman Filter) ---
                 Q = (sigma_v.view(B, 1, 1) ** 2) * torch.eye(D, device=args.device)
                 R = (sigma_y.view(B, 1, 1) ** 2) * torch.eye(D_obs, device=args.device)
-                
+
                 gt_v_f = forward_fun(gt_v_a, A)
                 gt_v_a = gt_v_f + torch.bmm(torch.randn_like(gt_v_f), Q.sqrt())
                 clean_h = H_fun(gt_v_a, H)
@@ -5694,91 +5811,941 @@ def test_linear_sampling_error(loader, args, num_resamples):
                 gt_v_a = (gt_v_f.transpose(-1,-2) + K @ (obs_y - H_fun(gt_v_f, H)).transpose(-1,-2)).transpose(-1,-2)
 
                 # --- Resampling and Metric Calculation Loop ---
-                step_rmses, step_rmvs, step_es1s, step_w2s, step_eds = [], [], [], [], []
+                step_rmses, step_es1s, step_vss, step_w2s = [], [], [], []
                 L_a = torch.linalg.cholesky(P_a)
-                
+
                 for _ in range(num_resamples):
                     noise = torch.randn(B, N, D, device=args.device)
                     ens_v_a = gt_v_a + torch.bmm(noise, L_a.transpose(-1,-2))
-                    
+
                     ens_mean = ens_v_a.mean(dim=1)
-                    P_ens_a = get_ens_cov(ens_v_a) 
+                    P_ens_a = get_ens_cov(ens_v_a)
 
                     # --- Calculate Metrics for this Sample Set ---
                     rmse = torch.sqrt(torch.mean((ens_mean - gt_v_a.squeeze(1)) ** 2, dim=-1))
                     step_rmses.append(rmse)
 
-                    rmv = torch.sqrt(torch.mean((ens_v_a - gt_v_a)**2, dim=(1,-1)))
-                    step_rmvs.append(rmv)
-                    
-                    es1 = compute_es(ens_v_a.unsqueeze(0), gt_v_a.squeeze(1).unsqueeze(0)).squeeze(0)
+
+                    es1 = compute_es(ens_v_a.unsqueeze(0), gt_v_a.squeeze(1).unsqueeze(0), geometry="circle" if getattr(args, "dataset", None) == "doubling1d" else None).squeeze(0)
                     step_es1s.append(es1)
 
+                    vs = compute_variogram_score(
+                        ens_v_a.unsqueeze(0),
+                        gt_v_a.squeeze(1).unsqueeze(0),
+                        p=getattr(args, "vs_p", 1.0),
+                    ).squeeze(0)
+                    step_vss.append(vs)
+
                     w2 = wasserstein2_multivariate_gaussian(
-                        mean_true=gt_v_a.squeeze(1), cov_true=P_a, 
+                        mean_true=gt_v_a.squeeze(1), cov_true=P_a,
                         mean_sample=ens_mean, cov_sample=P_ens_a
                     )
                     step_w2s.append(w2)
-                    ed = _compute_particle_gaussian_energy_distance(
-                        particles=ens_v_a,
-                        gaussian_mean=gt_v_a.squeeze(1),
-                        gaussian_cov=P_a,
-                        mc_samples=ed_mc_samples,
-                        mc_generator=ed_metric_gen,
-                    )
-                    step_eds.append(ed)
 
                 # --- Average metrics over the resamples for this time step ---
                 rmse_list.append(torch.stack(step_rmses).mean(dim=0))
-                rmv_list.append(torch.stack(step_rmvs).mean(dim=0))
                 es1_list.append(torch.stack(step_es1s).mean(dim=0))
+                vs_list.append(torch.stack(step_vss).mean(dim=0))
                 w2_diff_list.append(torch.stack(step_w2s).mean(dim=0))
-                ed_diff_list.append(torch.stack(step_eds).mean(dim=0))
-                
+
                 gt_list.append(gt_v_a.squeeze(1))
 
             # --- Process and Store Batch Results (Averaged over trajectory) ---
             gt_tensor = torch.stack(gt_list, dim=0)
-            
+
             rmse_val = torch.stack(rmse_list).mean(dim=0)
-            rmv_val = torch.stack(rmv_list).mean(dim=0)
             es1_val = torch.stack(es1_list).mean(dim=0)
+            vs_val = torch.stack(vs_list).mean(dim=0)
             w2_diff_val = torch.stack(w2_diff_list).mean(dim=0)
-            ed_diff_val = torch.stack(ed_diff_list).mean(dim=0)
 
             rms_val = torch.sqrt(torch.mean(gt_tensor ** 2, dim=-1)).mean(dim=0)
             rrmse_val = rmse_val / rms_val
-            res1_val = es1_val / torch.mean(torch.norm(gt_tensor, p=2, dim=-1), dim=0)
+            res1_val = es1_val / _energy_score_reference_norm(
+                gt_tensor, dataset=getattr(args, "dataset", None),
+            ).mean(dim=0)
 
             # --- Aggregate Results ---
             all_results['rmse'] = torch.cat((all_results['rmse'], rmse_val))
-            all_results['rmv'] = torch.cat((all_results['rmv'], rmv_val))
             all_results['rrmse'] = torch.cat((all_results['rrmse'], rrmse_val))
             all_results['es1'] = torch.cat((all_results['es1'], es1_val))
+            all_results['vs'] = torch.cat((all_results['vs'], vs_val))
             all_results['res1'] = torch.cat((all_results['res1'], res1_val))
             all_results['w2_diff'] = torch.cat((all_results['w2_diff'], w2_diff_val))
-            all_results['ed_diff'] = torch.cat((all_results['ed_diff'], ed_diff_val))
 
     # --- Final Metrics Calculation ---
     final_metrics = {}
     nan_mask = torch.isnan(all_results['rrmse'])
     valid_B_mask = ~nan_mask
-    
+
     if not valid_B_mask.any():
-        metrics_keys = ['mean_rrmse', 'std_rrmse', 'mean_rmse', 'std_rmse', 
-                        'mean_rmv', 'std_rmv', 'mean_es1', 'std_es1',
+        metrics_keys = ['mean_rrmse', 'std_rrmse', 'mean_rmse', 'std_rmse',
+                        'mean_es1', 'std_es1',
                         'mean_res1', 'std_res1', 'mean_w2_diff', 'std_w2_diff',
-                        'mean_ed_diff', 'std_ed_diff']
+                        ]
         final_metrics = {key: float('nan') for key in metrics_keys}
         final_metrics['no_nan_percent'] = 0.0
     else:
         final_metrics['mean_rrmse'], final_metrics['std_rrmse'] = get_mean_std(all_results['rrmse'][valid_B_mask])
         final_metrics['mean_rmse'], final_metrics['std_rmse'] = get_mean_std(all_results['rmse'][valid_B_mask])
-        final_metrics['mean_rmv'], final_metrics['std_rmv'] = get_mean_std(all_results['rmv'][valid_B_mask])
         final_metrics['mean_es1'], final_metrics['std_es1'] = get_mean_std(all_results['es1'][valid_B_mask])
         final_metrics['mean_res1'], final_metrics['std_res1'] = get_mean_std(all_results['res1'][valid_B_mask])
         final_metrics['mean_w2_diff'], final_metrics['std_w2_diff'] = get_mean_std(all_results['w2_diff'][valid_B_mask])
-        final_metrics['mean_ed_diff'], final_metrics['std_ed_diff'] = get_mean_std(all_results['ed_diff'][valid_B_mask])
         final_metrics['no_nan_percent'] = torch.sum(valid_B_mask).float() / all_results['rrmse'].numel() * 100.0
 
+    final_metrics['mean_vs'], final_metrics['std_vs'] = _get_masked_traj_metric_mean_std(
+        all_results['vs'], valid_B_mask
+    )
+
     return final_metrics
+
+
+def _normalize_test_init_mode(args) -> str:
+    mode = str(getattr(args, "test_init_mode", "standard") or "standard").lower()
+    if mode not in {"standard", "random"}:
+        raise ValueError(
+            f"Unsupported test_init_mode='{mode}'. Use standard or random."
+        )
+    return mode
+
+def _safe_optional_seed(value) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip().lower() in {"", "none", "null"}:
+        return None
+    seed = int(value)
+    if seed < 0:
+        raise ValueError(f"Test initialization seed must be non-negative, got {seed}.")
+    return seed
+
+def _resolve_test_init_seed(args, mode: Optional[str] = None) -> Optional[int]:
+    """Resolve the dedicated initialization seed without changing standard defaults."""
+    mode = _normalize_test_init_mode(args) if mode is None else str(mode)
+    explicit_seed = _safe_optional_seed(getattr(args, "test_init_seed", None))
+    if explicit_seed is not None:
+        return explicit_seed
+
+    # Preserve the legacy global-RNG behavior for an unconfigured standard test.
+    if mode == "standard":
+        return None
+
+    # The random robustness suite uses one canonical initialization plan.  Its
+    # seed is intentionally independent of observation function and runtime RNG.
+    return 42
+
+def get_test_initialization_config(args) -> Dict[str, Any]:
+    """Return and validate the effective test-only initial-distribution config."""
+    mode = _normalize_test_init_mode(args)
+    seed = _resolve_test_init_seed(args, mode=mode)
+
+    if mode == "standard":
+        sigma_ens = getattr(args, "sigma_ens", None)
+        if sigma_ens is None:
+            raise ValueError("standard test initialization requires sigma_ens to be set.")
+        sigma_ens = float(sigma_ens)
+        if not math.isfinite(sigma_ens) or sigma_ens < 0:
+            raise ValueError(f"sigma_ens must be finite and non-negative, got {sigma_ens}.")
+        return {
+            "mode": mode,
+            "std": sigma_ens,
+            "seed": seed,
+        }
+
+    sigma_ens = getattr(args, "sigma_ens", None)
+    if sigma_ens is None:
+        raise ValueError("random test initialization requires sigma_ens to be set.")
+    base_std = float(sigma_ens)
+    if not math.isfinite(base_std) or base_std < 0:
+        raise ValueError(f"sigma_ens must be finite and non-negative, got {base_std}.")
+
+    num_trajectories = getattr(args, "test_traj_num", None)
+    state_dim = getattr(args, "ori_dim", None)
+    if num_trajectories is None or state_dim is None:
+        raise ValueError(
+            "random test initialization requires test_traj_num and ori_dim to be set."
+        )
+    num_trajectories = int(num_trajectories)
+    state_dim = int(state_dim)
+    if num_trajectories <= 0 or state_dim <= 0:
+        raise ValueError(
+            "random test initialization requires positive test_traj_num and ori_dim."
+        )
+
+    offset_low = float(getattr(args, "test_init_random_mean_offset_low", -3.0))
+    offset_high = float(getattr(args, "test_init_random_mean_offset_high", 3.0))
+    multiplier_low = float(
+        getattr(args, "test_init_random_std_multiplier_low", 1.0)
+    )
+    multiplier_high = float(
+        getattr(args, "test_init_random_std_multiplier_high", 3.0)
+    )
+    if not (
+        math.isfinite(offset_low)
+        and math.isfinite(offset_high)
+        and offset_low < offset_high
+    ):
+        raise ValueError(
+            "Random test-initialization offsets require finite offset_low < offset_high."
+        )
+    if not (
+        math.isfinite(multiplier_low)
+        and math.isfinite(multiplier_high)
+        and 0 < multiplier_low < multiplier_high
+    ):
+        raise ValueError(
+            "Random test-initialization std multipliers require finite "
+            "0 < multiplier_low < multiplier_high."
+        )
+    return {
+        "mode": mode,
+        "plan_version": 2,
+        "parameter_shape": "per_trajectory_per_dimension",
+        "std_mode": "base_std_multiplier",
+        "base_std": base_std,
+        "num_trajectories": num_trajectories,
+        "state_dim": state_dim,
+        "mean_offset_low": offset_low,
+        "mean_offset_high": offset_high,
+        "std_multiplier_low": multiplier_low,
+        "std_multiplier_high": multiplier_high,
+        "seed": seed,
+    }
+
+def get_test_initialization_tag(args) -> str:
+    """Return a stable output/cache tag; legacy standard initialization stays untagged."""
+    config = get_test_initialization_config(args)
+    if config["mode"] == "standard" and config["seed"] is None:
+        dataset_key = str(getattr(args, "dataset", "") or "").lower()
+        default_std = DATASET_INFO.get(dataset_key, {}).get("sigma_ens")
+        if default_std is not None and math.isclose(
+            float(config["std"]), float(default_std), rel_tol=0.0, abs_tol=1e-12
+        ):
+            return ""
+    payload = json.dumps(config, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:10]
+    return f"init-{config['mode']}-{digest}"
+
+def describe_test_initialization(args) -> str:
+    config = get_test_initialization_config(args)
+    mode = config["mode"]
+    if mode == "standard":
+        rng_desc = "legacy global RNG" if config["seed"] is None else f"seed={config['seed']}"
+        return f"standard: N(v0, {config['std']}^2 I), {rng_desc}"
+    return (
+        "random fixed plan per trajectory/dimension: "
+        f"a_td~U({config['mean_offset_low']}, {config['mean_offset_high']}), "
+        f"b_td~U({config['std_multiplier_low']}, {config['std_multiplier_high']}), "
+        f"N(v0_td+a_td, ({config['base_std']} b_td)^2), seed={config['seed']}"
+    )
+
+def _make_test_initialization_plan(
+    args,
+    device: Optional[torch.device] = None,
+    num_trajectories: Optional[int] = None,
+    state_dim: Optional[int] = None,
+):
+    """Pre-generate the complete test initialization plan with a fixed seed.
+
+    Random mean offsets and standard-deviation multipliers are stored on CPU in
+    canonical global-trajectory order.  Rebuilding this plan with the same
+    configuration therefore gives every observation function and method the
+    exact same per-trajectory, per-dimension initialization parameters.
+    """
+    config = get_test_initialization_config(args)
+    seed = config["seed"]
+    plan = {
+        "mode": config["mode"],
+        "noise_seed": None if seed is None else int(seed),
+        "seed": seed,
+        "offsets": None,
+        "std_multipliers": None,
+    }
+    if config["mode"] == "standard":
+        return plan
+
+    if num_trajectories is None:
+        num_trajectories = config["num_trajectories"]
+    if state_dim is None:
+        state_dim = config["state_dim"]
+    num_trajectories = int(num_trajectories)
+    state_dim = int(state_dim)
+    if num_trajectories <= 0 or state_dim <= 0:
+        raise ValueError(
+            "random test initialization plan requires positive trajectory and state dimensions."
+        )
+
+    parameter_generator = torch.Generator(device="cpu")
+    parameter_generator.manual_seed(int(seed))
+    parameter_draws = torch.rand(
+        (num_trajectories, state_dim, 2),
+        generator=parameter_generator,
+        dtype=torch.float64,
+    )
+    open_low = torch.nextafter(
+        torch.tensor(0.0, dtype=torch.float64),
+        torch.tensor(1.0, dtype=torch.float64),
+    ).item()
+    open_high = torch.nextafter(
+        torch.tensor(1.0, dtype=torch.float64),
+        torch.tensor(0.0, dtype=torch.float64),
+    ).item()
+    parameter_draws.clamp_(min=open_low, max=open_high)
+    offsets = (
+        config["mean_offset_low"]
+        + (config["mean_offset_high"] - config["mean_offset_low"])
+        * parameter_draws[..., 0]
+    )
+    std_multipliers = (
+        config["std_multiplier_low"]
+        + (config["std_multiplier_high"] - config["std_multiplier_low"])
+        * parameter_draws[..., 1]
+    )
+    # Clamp the mapped values rather than the unit draws.  Clamping the latter
+    # is insufficient because the affine transform can round back to an exact
+    # endpoint (for example, -3 + 6 * nextafter(0, 1) == -3 in float64).
+    offset_low_inside = torch.nextafter(
+        torch.tensor(config["mean_offset_low"], dtype=torch.float64),
+        torch.tensor(config["mean_offset_high"], dtype=torch.float64),
+    ).item()
+    offset_high_inside = torch.nextafter(
+        torch.tensor(config["mean_offset_high"], dtype=torch.float64),
+        torch.tensor(config["mean_offset_low"], dtype=torch.float64),
+    ).item()
+    multiplier_low_inside = torch.nextafter(
+        torch.tensor(config["std_multiplier_low"], dtype=torch.float64),
+        torch.tensor(config["std_multiplier_high"], dtype=torch.float64),
+    ).item()
+    multiplier_high_inside = torch.nextafter(
+        torch.tensor(config["std_multiplier_high"], dtype=torch.float64),
+        torch.tensor(config["std_multiplier_low"], dtype=torch.float64),
+    ).item()
+    offsets.clamp_(min=offset_low_inside, max=offset_high_inside)
+    std_multipliers.clamp_(
+        min=multiplier_low_inside,
+        max=multiplier_high_inside,
+    )
+    plan["offsets"] = offsets
+    plan["std_multipliers"] = std_multipliers
+    return plan
+
+def _clamp_to_open_interval(
+    values: torch.Tensor,
+    low: float,
+    high: float,
+) -> torch.Tensor:
+    """Keep values strictly inside ``(low, high)`` in their runtime dtype."""
+    low_tensor = torch.as_tensor(low, dtype=values.dtype, device=values.device)
+    high_tensor = torch.as_tensor(high, dtype=values.dtype, device=values.device)
+    low_inside = torch.nextafter(low_tensor, high_tensor)
+    high_inside = torch.nextafter(high_tensor, low_tensor)
+    return torch.maximum(torch.minimum(values, high_inside), low_inside)
+
+def _derive_test_init_trajectory_seed(base_seed: int, trajectory_index: int, stream: str) -> int:
+    """Derive a stable torch seed for one global trajectory and RNG stream."""
+    payload = f"{int(base_seed)}:{int(trajectory_index)}:{stream}".encode("utf-8")
+    seed_bytes = hashlib.sha256(payload).digest()[:8]
+    return int.from_bytes(seed_bytes, byteorder="little", signed=False) % (2**63 - 1)
+
+def _sample_test_initial_ensemble(
+    v0: torch.Tensor,
+    ensemble_size: int,
+    args,
+    initialization_plan=None,
+    trajectory_start_index: int = 0,
+    return_info: bool = False,
+):
+    """Sample a test ensemble from the configured distribution around ``v0``.
+
+    ``v0`` has shape [B, D].  Random mode uses one pre-generated offset and one
+    standard-deviation multiplier for every global trajectory and state
+    dimension.
+    """
+    if v0.ndim != 2:
+        raise ValueError(f"v0 must have shape [B, D], got {tuple(v0.shape)}.")
+    if not torch.is_floating_point(v0):
+        raise TypeError("v0 must be a floating-point tensor.")
+    ensemble_size = int(ensemble_size)
+    if ensemble_size <= 0:
+        raise ValueError(f"ensemble_size must be positive, got {ensemble_size}.")
+    trajectory_start_index = int(trajectory_start_index)
+    if trajectory_start_index < 0:
+        raise ValueError(
+            f"trajectory_start_index must be non-negative, got {trajectory_start_index}."
+        )
+
+    config = get_test_initialization_config(args)
+    batch_size, state_dim = v0.shape
+    if initialization_plan is None:
+        initialization_plan = _make_test_initialization_plan(
+            args,
+            device=v0.device,
+            num_trajectories=trajectory_start_index + batch_size,
+            state_dim=state_dim,
+        )
+    noise_seed = initialization_plan["noise_seed"]
+    offset = None
+    std_multiplier = None
+    if config["mode"] == "standard":
+        mean = v0.unsqueeze(1)
+        std = torch.full(
+            (batch_size, 1, 1),
+            config["std"],
+            device=v0.device,
+            dtype=v0.dtype,
+        )
+    else:
+        plan_offsets = initialization_plan.get("offsets")
+        plan_multipliers = initialization_plan.get("std_multipliers")
+        trajectory_end_index = trajectory_start_index + batch_size
+        if plan_offsets is None or plan_multipliers is None:
+            raise ValueError("random test initialization plan is missing parameters.")
+        if plan_offsets.ndim != 2 or plan_multipliers.shape != plan_offsets.shape:
+            raise ValueError("random test initialization plan has invalid parameter shapes.")
+        if plan_offsets.shape[1] != state_dim:
+            raise ValueError(
+                "random test initialization plan state dimension does not match v0."
+            )
+        if trajectory_end_index > plan_offsets.shape[0]:
+            raise ValueError(
+                "random test initialization plan does not cover every requested trajectory."
+            )
+        offset = plan_offsets[
+            trajectory_start_index:trajectory_end_index
+        ].to(device=v0.device, dtype=v0.dtype)
+        offset = _clamp_to_open_interval(
+            offset,
+            config["mean_offset_low"],
+            config["mean_offset_high"],
+        ).unsqueeze(1)
+        std_multiplier = plan_multipliers[
+            trajectory_start_index:trajectory_end_index
+        ].to(device=v0.device, dtype=v0.dtype)
+        std_multiplier = _clamp_to_open_interval(
+            std_multiplier,
+            config["std_multiplier_low"],
+            config["std_multiplier_high"],
+        ).unsqueeze(1)
+        std = config["base_std"] * std_multiplier
+        mean = v0.unsqueeze(1) + offset
+
+    if noise_seed is None:
+        standard_normal = torch.randn(
+            (batch_size, ensemble_size, state_dim),
+            device=v0.device,
+            dtype=v0.dtype,
+        )
+    else:
+        standard_normal = torch.empty(
+            (batch_size, ensemble_size, state_dim),
+            device=v0.device,
+            dtype=v0.dtype,
+        )
+        for local_index in range(batch_size):
+            global_index = trajectory_start_index + local_index
+            noise_generator = torch.Generator(device=v0.device)
+            noise_generator.manual_seed(
+                _derive_test_init_trajectory_seed(
+                    noise_seed, global_index, stream="standard-normal"
+                )
+            )
+            standard_normal[local_index] = torch.randn(
+                (ensemble_size, state_dim),
+                generator=noise_generator,
+                device=v0.device,
+                dtype=v0.dtype,
+            )
+    ensemble = mean + std * standard_normal
+    if not return_info:
+        return ensemble
+    return ensemble, {
+        "mode": config["mode"],
+        "mean": mean,
+        "std": std,
+        "offset": offset,
+        "std_multiplier": std_multiplier,
+        "trajectory_start_index": trajectory_start_index,
+    }
+
+def _sample_pf_posterior_subsamples(
+    particles: torch.Tensor,
+    num_groups: int = PF_POST_SUBSAMPLE_NUM_GROUPS,
+    samples_per_group: int = PF_POST_SUBSAMPLE_GROUP_SIZE,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Draw inexpensive, independent posterior subsamples for each trajectory.
+
+    Sampling is with replacement so the work and temporary memory scale with the
+    requested sample count rather than the (potentially million-particle) cloud.
+
+    Args:
+        particles: Posterior PF particles with shape ``[B, Np, D]``.
+        num_groups: Number of independently drawn groups per trajectory.
+        samples_per_group: Number of draws in each group.
+        generator: Optional dedicated generator. Passing one keeps sampling from
+            advancing the PF's global random-number stream.
+
+    Returns:
+        A tensor with shape ``[B, num_groups, samples_per_group, D]`` on the
+        same device and with the same dtype as ``particles``.
+    """
+    if particles.ndim != 3:
+        raise ValueError(
+            "PF posterior subsampling expects particles with shape [B, Np, D], "
+            f"got {tuple(particles.shape)}."
+        )
+    if int(num_groups) <= 0:
+        raise ValueError(f"num_groups must be positive, got {num_groups}.")
+    if int(samples_per_group) <= 0:
+        raise ValueError(
+            f"samples_per_group must be positive, got {samples_per_group}."
+        )
+
+    batch_size, particle_count, _ = particles.shape
+    if particle_count <= 0:
+        raise ValueError("Cannot subsample an empty PF posterior cloud.")
+
+    sample_indices = torch.randint(
+        low=0,
+        high=particle_count,
+        size=(batch_size, int(num_groups), int(samples_per_group)),
+        device=particles.device,
+        generator=generator,
+    )
+    batch_indices = torch.arange(batch_size, device=particles.device).view(-1, 1, 1)
+    return particles[batch_indices, sample_indices]
+
+def _compute_pf_subsample_energy_distance_step(
+    ens_step: torch.Tensor,
+    pf_entry: Dict[str, Any],
+    step_idx: int,
+    group_idx: int = 0,
+    pair_chunk_size: int = 256,
+    dataset: Optional[str] = None,
+) -> Optional[torch.Tensor]:
+    """Compare one ensemble-analysis step with one cached PF sample group.
+
+    ``post_subsamples`` is expected to have layout ``[T-1,B,G,S,D]`` and is
+    intentionally allowed to remain on CPU.  Only the selected time/group
+    slice is transferred to the ensemble device.  ``None`` means the cache is
+    from an older run and has no posterior-subsample key.
+    """
+    post_subsamples = pf_entry.get("post_subsamples", None)
+    if post_subsamples is None:
+        return None
+    if not torch.is_tensor(post_subsamples) or post_subsamples.ndim != 5:
+        raise ValueError(
+            "PF cache key 'post_subsamples' must be a tensor with shape "
+            f"[T-1,B,G,S,D], got {type(post_subsamples).__name__} "
+            f"with shape {getattr(post_subsamples, 'shape', None)}."
+        )
+    if ens_step.ndim != 3:
+        raise ValueError(f"ens_step must have shape [B,N,D], got {tuple(ens_step.shape)}.")
+    if not (0 <= int(step_idx) < int(post_subsamples.shape[0])):
+        raise IndexError(
+            f"PF subsample step {step_idx} is outside [0, {post_subsamples.shape[0]})."
+        )
+    if not (0 <= int(group_idx) < int(post_subsamples.shape[2])):
+        raise IndexError(
+            f"PF subsample group {group_idx} is outside [0, {post_subsamples.shape[2]})."
+        )
+    if int(ens_step.shape[-1]) != int(post_subsamples.shape[-1]):
+        raise ValueError(
+            "Ensemble and PF subsample state dimensions differ: "
+            f"{ens_step.shape[-1]} vs {post_subsamples.shape[-1]}."
+        )
+
+    b_use = min(int(ens_step.shape[0]), int(post_subsamples.shape[1]))
+    output = torch.full(
+        (ens_step.shape[0],),
+        float("nan"),
+        device=ens_step.device,
+        dtype=torch.float32,
+    )
+    if b_use <= 0:
+        return output
+
+    pf_samples_step = post_subsamples[step_idx, :b_use, group_idx]
+    pf_samples_step = pf_samples_step.to(
+        device=ens_step.device,
+        dtype=torch.float32,
+        non_blocking=True,
+    )
+    ens_use = ens_step[:b_use].to(dtype=torch.float32)
+
+    if str(dataset or "").lower() == "doubling1d":
+        if ens_use.shape[-1] != 1:
+            raise ValueError(
+                "doubling1d PF energy distance expects a scalar angle state, "
+                f"got D={ens_use.shape[-1]}."
+            )
+
+        # The unit-circle chord metric is continuous across the 0/1 seam and
+        # keeps the comparison inside an ordinary Euclidean energy distance.
+
+    finite_rows = (
+        torch.isfinite(ens_use).all(dim=(1, 2))
+        & torch.isfinite(pf_samples_step).all(dim=(1, 2))
+    )
+    valid_indices = torch.nonzero(finite_rows, as_tuple=False).squeeze(-1)
+    if valid_indices.numel() == 0:
+        return output
+
+    valid_ens = ens_use.index_select(0, valid_indices)
+    valid_pf = pf_samples_step.index_select(0, valid_indices)
+    if str(dataset or "").lower() == "doubling1d":
+        energy_distance = compute_circle_energy_distance(valid_ens, valid_pf)
+    else:
+        energy_distance = compute_biased_energy_distance(
+            valid_ens, valid_pf, pair_chunk_size=pair_chunk_size,
+        )
+    energy_distance = energy_distance.to(torch.float32)
+    output.index_copy_(0, valid_indices, energy_distance)
+    return output
+
+def _resolve_pf_energy_distance_groups(
+    cached_pf_data: List[Dict[str, Any]],
+    args: Any,
+) -> Tuple[int, ...]:
+    """Select cached PF subsample groups without changing non-L63 behavior.
+
+    L63 evaluation requires all four saved 1,000-particle groups.  Other
+    datasets keep using the single group selected by the existing CLI option.
+    An empty tuple means that the loaded cache predates ``post_subsamples``.
+    """
+    selected_group = int(getattr(args, "pf_energy_distance_subsample_group", 0))
+    group_counts = []
+    entries_with_subsamples = 0
+    for entry_idx, entry in enumerate(cached_pf_data):
+        if not isinstance(entry, dict):
+            continue
+        post_subsamples = entry.get("post_subsamples", None)
+        if post_subsamples is None:
+            continue
+        entries_with_subsamples += 1
+        if not torch.is_tensor(post_subsamples) or post_subsamples.ndim != 5:
+            raise ValueError(
+                "PF cache key 'post_subsamples' must be a tensor with shape "
+                f"[T-1,B,G,S,D]; cache entry {entry_idx} has "
+                f"{type(post_subsamples).__name__} with shape "
+                f"{getattr(post_subsamples, 'shape', None)}."
+            )
+        group_counts.append(int(post_subsamples.shape[2]))
+
+    if entries_with_subsamples == 0:
+        return ()
+
+    dataset = str(getattr(args, "dataset", "")).lower()
+    if dataset == "lorenz63":
+        if entries_with_subsamples != len(cached_pf_data):
+            raise ValueError(
+                "L63 PF energy-distance verification requires post_subsamples "
+                "in every cached batch entry."
+            )
+        if min(group_counts) < PF_POST_SUBSAMPLE_NUM_GROUPS:
+            raise ValueError(
+                "L63 PF energy-distance verification requires four cached "
+                f"subsample groups, but the smallest cache entry has {min(group_counts)}."
+            )
+        return tuple(range(PF_POST_SUBSAMPLE_NUM_GROUPS))
+
+    if selected_group < 0 or selected_group >= min(group_counts):
+        raise ValueError(
+            f"PF subsample group {selected_group} is unavailable; cached entries "
+            f"contain at least {min(group_counts)} group(s)."
+        )
+    return (selected_group,)
+
+def _compute_pf_subsample_energy_distance_groups_step(
+    ens_step: torch.Tensor,
+    pf_entry: Dict[str, Any],
+    step_idx: int,
+    group_indices: Tuple[int, ...],
+    pair_chunk_size: int = 256,
+    dataset: Optional[str] = None,
+) -> Optional[torch.Tensor]:
+    """Return per-trajectory energy divergence for each requested PF group.
+
+    The output layout is ``[B,G]``.  Each column is computed independently so
+    the four L63 reference groups remain distinct until final aggregation.
+    """
+    group_values = []
+    for group_idx in group_indices:
+        values = _compute_pf_subsample_energy_distance_step(
+            ens_step=ens_step,
+            pf_entry=pf_entry,
+            step_idx=step_idx,
+            group_idx=group_idx,
+            pair_chunk_size=pair_chunk_size,
+            dataset=dataset,
+        )
+        if values is None:
+            return None
+        group_values.append(values)
+    if not group_values:
+        return None
+    return torch.stack(group_values, dim=1)
+
+def _accumulate_rank_histogram_events_(
+    counts_by_traj_dim: torch.Tensor,
+    sample_counts_by_traj_dim: torch.Tensor,
+    rank_stats: Dict[str, Any],
+) -> None:
+    """Accumulate compact rank events into one batch-level trajectory histogram."""
+    ranks = rank_stats.get('ranks')
+    trajectory_indices = rank_stats.get('trajectory_indices')
+    if ranks is None or trajectory_indices is None:
+        raise KeyError(
+            "Rank events are missing; call compute_ensemble_rank_histogram "
+            "with return_rank_events=True."
+        )
+
+    ranks = ranks.detach().cpu().to(torch.int64)
+    trajectory_indices = trajectory_indices.detach().cpu().to(torch.int64).reshape(-1)
+    if ranks.ndim != 2 or ranks.shape[0] != trajectory_indices.numel():
+        raise ValueError(
+            "Rank events must have shapes [K,D] and [K], got "
+            f"{tuple(ranks.shape)} and {tuple(trajectory_indices.shape)}"
+        )
+
+    B, D, num_bins = counts_by_traj_dim.shape
+    if sample_counts_by_traj_dim.shape != (B, D) or ranks.shape[1] != D:
+        raise ValueError(
+            "Rank accumulator/event shape mismatch: counts="
+            f"{tuple(counts_by_traj_dim.shape)}, sample_counts="
+            f"{tuple(sample_counts_by_traj_dim.shape)}, ranks={tuple(ranks.shape)}"
+        )
+    if ranks.numel() == 0:
+        return
+    if (
+        torch.any(trajectory_indices < 0)
+        or torch.any(trajectory_indices >= B)
+        or torch.any(ranks < 0)
+        or torch.any(ranks >= num_bins)
+    ):
+        raise ValueError("Rank events contain an out-of-range trajectory index or rank.")
+
+    trajectory_grid = trajectory_indices.unsqueeze(1).expand_as(ranks)
+    dimension_grid = torch.arange(D, dtype=torch.int64).unsqueeze(0).expand_as(ranks)
+    counts_by_traj_dim.index_put_(
+        (
+            trajectory_grid.reshape(-1),
+            dimension_grid.reshape(-1),
+            ranks.reshape(-1),
+        ),
+        torch.ones(ranks.numel(), dtype=counts_by_traj_dim.dtype),
+        accumulate=True,
+    )
+    samples_per_traj = torch.bincount(trajectory_indices, minlength=B)
+    sample_counts_by_traj_dim += samples_per_traj.unsqueeze(1).expand(B, D)
+
+def _add_rank_trajectory_summary_metrics(
+    final_metrics: Dict[str, Any],
+    counts_by_traj_dim_batches: List[torch.Tensor],
+    sample_counts_by_traj_dim_batches: List[torch.Tensor],
+    valid_B_mask: Optional[torch.Tensor],
+) -> None:
+    """Attach exact trajectory-level RHVar values and sample statistics.
+
+    Rank counts are accumulated over the complete time axis before this helper
+    normalizes each trajectory histogram.  ``valid_B_mask`` is the same mask
+    used for the other trajectory-level evaluation metrics, so a trajectory
+    that diverged part-way through testing is not included in the reported
+    cross-trajectory mean/std.  Its actual partial sample count remains in
+    ``rank_total_samples_by_traj`` for diagnostics.
+    """
+    if not counts_by_traj_dim_batches:
+        final_metrics['rank_freq_var_by_traj'] = []
+        final_metrics['rank_total_samples_by_traj'] = []
+        final_metrics['rank_freq_var_times_samples_by_traj'] = []
+        final_metrics['rank_valid_traj_count'] = 0
+        final_metrics['mean_rank_freq_var_times_samples'] = float('nan')
+        final_metrics['std_rank_freq_var_times_samples'] = float('nan')
+        return
+
+    counts_by_traj_dim = torch.cat(counts_by_traj_dim_batches, dim=0)
+    sample_counts_by_traj_dim = torch.cat(sample_counts_by_traj_dim_batches, dim=0)
+    rank_stats_by_traj = summarize_rank_histogram_counts_by_trajectory(
+        counts_by_traj_dim,
+        sample_counts_by_traj_dim,
+    )
+
+    freq_var_by_traj = rank_stats_by_traj['freq_var_by_traj'].clone()
+    total_samples_by_traj = rank_stats_by_traj['total_samples_by_traj'].clone()
+    freq_var_times_samples = rank_stats_by_traj['freq_var_times_samples_by_traj'].clone()
+    valid_rank_traj_mask = rank_stats_by_traj['valid_traj_mask'].clone()
+
+    if valid_B_mask is not None:
+        metric_valid_mask = valid_B_mask.detach().cpu().to(torch.bool).reshape(-1)
+        if metric_valid_mask.numel() != valid_rank_traj_mask.numel():
+            raise ValueError(
+                "Rank trajectory count does not match metric validity mask: "
+                f"{valid_rank_traj_mask.numel()} vs {metric_valid_mask.numel()}"
+            )
+        valid_rank_traj_mask &= metric_valid_mask
+
+    freq_var_by_traj[~valid_rank_traj_mask] = float('nan')
+    freq_var_times_samples[~valid_rank_traj_mask] = float('nan')
+
+    final_metrics['rank_freq_var_by_traj'] = freq_var_by_traj.tolist()
+    final_metrics['rank_total_samples_by_traj'] = total_samples_by_traj.tolist()
+    final_metrics['rank_freq_var_times_samples_by_traj'] = freq_var_times_samples.tolist()
+    final_metrics['rank_valid_traj_count'] = int(valid_rank_traj_mask.sum().item())
+    valid_weighted_values = freq_var_times_samples[valid_rank_traj_mask]
+    if valid_weighted_values.numel() == 0:
+        weighted_mean = weighted_std = float('nan')
+    elif valid_weighted_values.numel() == 1:
+        weighted_mean = float(valid_weighted_values.item())
+        weighted_std = float('nan')
+    else:
+        weighted_mean, weighted_std = get_mean_std(valid_weighted_values)
+    final_metrics['mean_rank_freq_var_times_samples'] = weighted_mean
+    final_metrics['std_rank_freq_var_times_samples'] = weighted_std
+
+def _add_pf_energy_distance_summary_metrics(
+    final_metrics: Dict[str, Any],
+    all_results: Dict[str, Any],
+    valid_B_mask: Optional[torch.Tensor],
+    enabled: bool,
+    group_indices: Tuple[int, ...],
+) -> None:
+    """Summarize PF-subsample energy divergence across trajectories and groups."""
+    if not enabled:
+        return
+    values = all_results.get("pf_energy_distance")
+    if not torch.is_tensor(values):
+        values = torch.empty((0, len(group_indices)), dtype=torch.float32)
+    if values.ndim == 1:
+        values = values.unsqueeze(1)
+    if values.ndim != 2 or values.shape[1] != len(group_indices):
+        raise ValueError(
+            "PF energy-distance results must have shape [num_trajectories, num_groups], "
+            f"got {tuple(values.shape)} for groups {group_indices}."
+        )
+    if valid_B_mask is not None:
+        mask = valid_B_mask.to(device=values.device, dtype=torch.bool).reshape(-1)
+        if mask.numel() != values.shape[0]:
+            raise ValueError(
+                "PF energy-distance validity mask length does not match trajectories: "
+                f"{mask.numel()} vs {values.shape[0]}."
+            )
+        values = values[mask]
+
+    # Exact trajectory-level FED: each row first averages across all requested
+    # PF subsample groups, then the distribution is summarized across rows.
+    # Requiring every group to be finite keeps every trajectory on the same
+    # estimand and avoids silently averaging different group subsets.
+    finite_traj_mask = torch.isfinite(values).all(dim=1)
+    trajectory_values = values[finite_traj_mask].mean(dim=1)
+    trajectory_count = int(trajectory_values.numel())
+    if trajectory_count == 0:
+        trajectory_mean = float("nan")
+        trajectory_std = float("nan")
+    else:
+        trajectory_mean = float(trajectory_values.mean().item())
+        trajectory_std = (
+            float(trajectory_values.std(unbiased=True).item())
+            if trajectory_count > 1
+            else float("nan")
+        )
+
+    group_means = []
+    group_stds = []
+    group_ses = []
+    group_counts = []
+    for group_col in range(values.shape[1]):
+        finite_values = values[:, group_col]
+        finite_values = finite_values[torch.isfinite(finite_values)]
+        count = int(finite_values.numel())
+        group_counts.append(count)
+        if count == 0:
+            mean_value = std_value = se_value = float("nan")
+        else:
+            mean_value = float(finite_values.mean().item())
+            std_value = (
+                float(finite_values.std(unbiased=True).item()) if count > 1 else float("nan")
+            )
+            se_value = std_value / math.sqrt(count) if math.isfinite(std_value) else float("nan")
+        group_means.append(mean_value)
+        group_stds.append(std_value)
+        group_ses.append(se_value)
+
+    finite_group_means = torch.tensor(
+        [value for value in group_means if math.isfinite(value)], dtype=torch.float64
+    )
+    num_valid_groups = int(finite_group_means.numel())
+    aggregate_mean = (
+        float(finite_group_means.mean().item()) if num_valid_groups > 0 else float("nan")
+    )
+    if len(group_indices) == 1:
+        # Preserve the historical single-group meaning for non-L63 datasets.
+        aggregate_std = group_stds[0]
+        aggregate_se = group_ses[0]
+    else:
+        aggregate_std = (
+            float(finite_group_means.std(unbiased=True).item())
+            if num_valid_groups > 1
+            else float("nan")
+        )
+        aggregate_se = (
+            aggregate_std / math.sqrt(num_valid_groups)
+            if math.isfinite(aggregate_std)
+            else float("nan")
+        )
+
+    final_metrics["mean_pf_energy_distance"] = aggregate_mean
+    final_metrics["std_pf_energy_distance"] = aggregate_std
+    final_metrics["se_pf_energy_distance"] = aggregate_se
+    final_metrics["mean_pf_energy_distance_traj"] = trajectory_mean
+    final_metrics["std_pf_energy_distance_traj"] = trajectory_std
+    final_metrics["pf_energy_distance_valid_trajectories"] = trajectory_count
+    final_metrics["mean_pf_energy_distance_by_group"] = group_means
+    final_metrics["std_pf_energy_distance_by_group"] = group_stds
+    final_metrics["se_pf_energy_distance_by_group"] = group_ses
+    final_metrics["pf_energy_distance_valid_trajectories_by_group"] = group_counts
+    final_metrics["pf_energy_distance_subsample_groups"] = list(group_indices)
+    final_metrics["pf_energy_distance_num_groups"] = len(group_indices)
+    final_metrics["pf_energy_distance_subsample_group"] = (
+        int(group_indices[0]) if len(group_indices) == 1 else None
+    )
+
+def _prepare_test_metric_geometry(
+    ens_states: torch.Tensor,
+    true_states: torch.Tensor,
+    geometry: Optional[str] = None,
+    dataset: Optional[str] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Represent periodic scalar angles in a seam-free metric space.
+
+    The doubling map state is an angle modulo one.  Its test metrics therefore
+    use the ordinary Euclidean metric after embedding ``x`` as
+    ``(cos(2*pi*x), sin(2*pi*x))``.  Other datasets keep their original state
+    representation.  This helper accepts both step and trajectory tensors as
+    long as their final state dimensions match.
+    """
+    geometry_key = None if geometry is None else str(geometry).strip().lower()
+    if geometry_key not in {None, "euclidean", "circle"}:
+        raise ValueError(
+            f"Unsupported test metric geometry '{geometry}'. "
+            "Expected 'euclidean' or 'circle'."
+        )
+
+    dataset_key = str(dataset or "").strip().lower()
+    use_circle = geometry_key == "circle" or dataset_key == "doubling1d"
+    if not use_circle:
+        return ens_states, true_states
+
+    if ens_states.shape[-1] != 1 or true_states.shape[-1] != 1:
+        raise ValueError(
+            "Circle test metrics expect scalar angle states, got ensemble/truth "
+            f"dimensions {ens_states.shape[-1]} and {true_states.shape[-1]}."
+        )
+
+    return unit_circle_embedding(ens_states), unit_circle_embedding(true_states)
+
+def _energy_score_reference_norm(
+    true_states: torch.Tensor,
+    dataset: Optional[str] = None,
+) -> torch.Tensor:
+    """Use the same reference space for ES and its relative normalization."""
+    if str(dataset or "").lower() == "doubling1d":
+        true_states = unit_circle_embedding(true_states)
+    return torch.norm(true_states, p=2, dim=-1)

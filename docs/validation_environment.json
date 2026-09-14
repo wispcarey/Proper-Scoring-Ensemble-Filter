@@ -1,0 +1,19 @@
+{
+  "python": "3.12.2",
+  "packages": {
+    "torch": "2.4.0",
+    "numpy": "2.4.6",
+    "scipy": "1.16.0",
+    "pandas": "2.2.2",
+    "matplotlib": "3.10.3",
+    "tqdm": "4.66.4",
+    "Pillow": "10.4.0",
+    "POT": "0.9.5",
+    "jupyter": "1.1.1",
+    "pytest": "9.1.1"
+  },
+  "notes": [
+    "CPU validation environment; CUDA paper-scale timing experiments were not rerun.",
+    "Dependencies listed here are the tested versions, not a complete lockfile."
+  ]
+}

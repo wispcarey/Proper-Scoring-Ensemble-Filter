@@ -1417,102 +1417,6 @@ def _isotropic_kde_2d(
     return xx, yy, density
 
 
-def _empirical_1d_w2(x: np.ndarray, y: np.ndarray) -> float:
-    """Approximate 1D Wasserstein-2 distance between empirical samples."""
-    x = x[np.isfinite(x)]
-    y = y[np.isfinite(y)]
-    if x.size == 0 or y.size == 0:
-        return float("nan")
-    x_sorted = np.sort(x.astype(np.float64))
-    y_sorted = np.sort(y.astype(np.float64))
-    n_q = int(max(x_sorted.size, y_sorted.size))
-    if n_q <= 1:
-        return float(abs(x_sorted[0] - y_sorted[0]))
-    q = np.linspace(0.0, 1.0, n_q, dtype=np.float64)
-    px = np.linspace(0.0, 1.0, x_sorted.size, dtype=np.float64)
-    py = np.linspace(0.0, 1.0, y_sorted.size, dtype=np.float64)
-    x_q = np.interp(q, px, x_sorted)
-    y_q = np.interp(q, py, y_sorted)
-    return float(np.sqrt(np.mean((x_q - y_q) ** 2)))
-
-
-def _sliced_w2_distance(
-    samples_a: np.ndarray,
-    samples_b: np.ndarray,
-    num_directions: int = 50,
-    rng: Optional[np.random.Generator] = None,
-) -> float:
-    """Compute sliced Wasserstein-2 distance in R^d using random projections."""
-    if rng is None:
-        rng = np.random.default_rng()
-    a = np.asarray(samples_a, dtype=np.float64)
-    b = np.asarray(samples_b, dtype=np.float64)
-    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]:
-        raise ValueError("Sliced W2 expects two 2D arrays with matching feature dimensions.")
-    d = a.shape[1]
-    if d <= 0:
-        return float("nan")
-    k = max(1, int(num_directions))
-    dirs = rng.normal(size=(k, d))
-    norms = np.linalg.norm(dirs, axis=1, keepdims=True)
-    dirs = dirs / np.clip(norms, 1e-12, None)
-
-    proj_a = a @ dirs.T
-    proj_b = b @ dirs.T
-    w2_list = []
-    for j in range(k):
-        w2_j = _empirical_1d_w2(proj_a[:, j], proj_b[:, j])
-        if np.isfinite(w2_j):
-            w2_list.append(w2_j)
-    if len(w2_list) == 0:
-        return float("nan")
-    return float(np.mean(w2_list))
-
-
-def _fitted_gaussian_swd_ratio(
-    points: np.ndarray,
-    num_directions: int = 50,
-    num_reference_samples: int = 1000000,
-) -> Tuple[float, float, float]:
-    """Return (ratio, swd(points, gaussian), swd(gaussian, gaussian baseline))."""
-    pts = np.asarray(points, dtype=np.float64)
-    pts = pts[np.isfinite(pts).all(axis=1)]
-    if pts.ndim != 2 or pts.shape[0] < 2:
-        return (float("nan"), float("nan"), float("nan"))
-
-    d = pts.shape[1]
-    mean = np.mean(pts, axis=0)
-    cov = np.cov(pts, rowvar=False)
-    cov = np.asarray(cov, dtype=np.float64)
-    if cov.ndim == 0:
-        cov = np.eye(d, dtype=np.float64) * float(cov)
-    cov = 0.5 * (cov + cov.T)
-
-    eigvals, eigvecs = np.linalg.eigh(cov)
-    eigvals = np.clip(eigvals, 1e-8, None)
-    cov_psd = eigvecs @ np.diag(eigvals) @ eigvecs.T
-
-    n_ref = max(2000, int(num_reference_samples))
-    n_pts = min(pts.shape[0], n_ref)
-    rng = np.random.default_rng()
-
-    if pts.shape[0] > n_pts:
-        sub_idx = rng.choice(pts.shape[0], size=n_pts, replace=False)
-        pts_eval = pts[sub_idx]
-    else:
-        pts_eval = pts
-
-    gauss_ref = rng.multivariate_normal(mean, cov_psd, size=n_ref)
-    gauss_a = rng.multivariate_normal(mean, cov_psd, size=n_ref)
-    gauss_b = rng.multivariate_normal(mean, cov_psd, size=n_ref)
-
-    swd_data = _sliced_w2_distance(pts_eval, gauss_ref, num_directions=num_directions, rng=rng)
-    swd_base = _sliced_w2_distance(gauss_a, gauss_b, num_directions=num_directions, rng=rng)
-    if not np.isfinite(swd_data) or not np.isfinite(swd_base) or abs(swd_base) < 1e-12:
-        return (float("nan"), swd_data, swd_base)
-    return (float(swd_data / swd_base), swd_data, swd_base)
-
-
 def _resolve_true_state_xyz(
     true_state: Optional[torch.Tensor],
     batch_idx: int,
@@ -1853,8 +1757,7 @@ def plot_and_test_point_clouds(
     posterior_tensor: torch.Tensor,
     num_samples_plot: int,
     prefix: str,
-    num_swd_reference_samples: int = 1000000,
-    num_swd_directions: int = 50,
+    *,
     plot_indices: Optional[List[int]] = None,
     history_traj: Optional[torch.Tensor] = None,
     true_state: Optional[torch.Tensor] = None,
@@ -1883,6 +1786,7 @@ def plot_and_test_point_clouds(
     - Save one fixed-range 3D view with fixed camera angle.
     - Save 6 quantile-density figures: dim1-3 and PCA1-3.
     - Adaptive ranges can be provided from cached PF range statistics.
+
     """
     dataset = str(getattr(args, "dataset", "")).lower()
     scatter_size_scale = float(max(0.1, scatter_size_scale))
@@ -1965,7 +1869,6 @@ def plot_and_test_point_clouds(
         print("Warning: no valid plot indices were provided.")
         return []
 
-    distance_records: List[Dict[str, Any]] = []
     contour_grid_bins = int(max(16, int(getattr(args, "pf_contour_grid_bins", 200))))
 
     def _merge_mode_ranges(
@@ -2210,23 +2113,6 @@ def plot_and_test_point_clouds(
             n_points=post_scatter.shape[0], is_3d=True, downsampled=post_downsampled
         )
 
-        compute_swd = bool(getattr(args, "pf_swd", False))
-        if compute_swd:
-            swd_ratio_prior, swd_data_prior, swd_base_prior = _fitted_gaussian_swd_ratio(
-                points=prior_full.numpy(),
-                num_directions=num_swd_directions,
-                num_reference_samples=num_swd_reference_samples,
-            )
-            swd_ratio_post, swd_data_post, swd_base_post = _fitted_gaussian_swd_ratio(
-                points=post_full.numpy(),
-                num_directions=num_swd_directions,
-                num_reference_samples=num_swd_reference_samples,
-            )
-        else:
-            swd_ratio_prior, swd_data_prior, swd_base_prior = float("nan"), float("nan"), float("nan")
-            swd_ratio_post, swd_data_post, swd_base_post = float("nan"), float("nan"), float("nan")
-        prior_ratio_str = f"{swd_ratio_prior:.3f}" if np.isfinite(swd_ratio_prior) else "nan"
-        post_ratio_str = f"{swd_ratio_post:.3f}" if np.isfinite(swd_ratio_post) else "nan"
         prior_size_scale = scatter_size_scale if prior_scatter.shape[0] < 500 else 1.0
         post_size_scale = scatter_size_scale if post_scatter.shape[0] < 500 else 1.0
         mode_specs = [
@@ -2243,7 +2129,6 @@ def plot_and_test_point_clouds(
                 prior_adapt_pca_custom,
                 "blue",
                 "predictive ensemble",
-                prior_ratio_str,
                 prior_marker_size_2d * prior_size_scale,
                 prior_marker_alpha_2d,
                 prior_marker_size_3d * prior_size_scale,
@@ -2264,7 +2149,6 @@ def plot_and_test_point_clouds(
                 post_adapt_pca_custom,
                 "red",
                 "filtering ensemble",
-                post_ratio_str,
                 post_marker_size_2d * post_size_scale,
                 post_marker_alpha_2d,
                 post_marker_size_3d * post_size_scale,
@@ -2304,7 +2188,6 @@ def plot_and_test_point_clouds(
             mode_adapt_pca_custom,
             mode_color,
             mode_label,
-            mode_ratio,
             size_2d,
             alpha_2d,
             size_3d,
@@ -2610,8 +2493,6 @@ def plot_and_test_point_clouds(
                 ax3d.set_ylabel("y")
                 ax3d.set_zlabel("z")
                 title_3d = f"{dataset} {mode_tag} 3D fixed"
-                if compute_swd:
-                    title_3d += f" | SWD ratio={mode_ratio}"
                 ax3d.set_title(title_3d, fontsize=11)
                 ax3d.legend(loc='best', fontsize=8, frameon=True)
             else:
@@ -2646,24 +2527,6 @@ def plot_and_test_point_clouds(
                         save_path=f"{prefix}_{i}_{mode_tag}_qden_PCA{p_idx+1}.png",
                     )
 
-        if compute_swd:
-            print(
-                f"[PF Plot] cloud={i}, "
-                f"prior: SWD(data,gauss)={swd_data_prior:.6f}, SWD(baseline)={swd_base_prior:.6f}, ratio={prior_ratio_str}; "
-                f"post: SWD(data,gauss)={swd_data_post:.6f}, SWD(baseline)={swd_base_post:.6f}, ratio={post_ratio_str}"
-            )
-            distance_records.append(
-                {
-                    "cloud_index": int(i),
-                    "prior_swd_ratio": float(swd_ratio_prior),
-                    "prior_swd_data": float(swd_data_prior),
-                    "prior_swd_baseline": float(swd_base_prior),
-                    "post_swd_ratio": float(swd_ratio_post),
-                    "post_swd_data": float(swd_data_post),
-                    "post_swd_baseline": float(swd_base_post),
-                }
-            )
-
     if not legend_in_figure:
         legend_dir = os.path.dirname(prefix) or "."
         legend_prefix_prior = os.path.join(legend_dir, f"{dataset}_prior")
@@ -2694,7 +2557,6 @@ def plot_and_test_point_clouds(
         )
 
     print(f"Processed {len(indices_to_process)} PF point-cloud pairs with prefix '{prefix}'.")
-    return distance_records
 
 
 def plot_pf_initial_distribution(

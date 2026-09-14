@@ -9,7 +9,12 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 DATASET="${DATASET:-lorenz63}"
 DEVICE="${DEVICE:-cuda}"
 SEED="${SEED:-42}"
-SIGMA_Y="${SIGMA_Y:-1.0}"
+case "$DATASET" in
+  lorenz63) DEFAULT_SIGMA_Y=2.0 ;;
+  doubling1d) DEFAULT_SIGMA_Y=0.2 ;;
+  *) DEFAULT_SIGMA_Y=1.0 ;;
+esac
+SIGMA_Y="${SIGMA_Y:-$DEFAULT_SIGMA_Y}"
 OBS_FN="${OBS_FN:-default}"
 PF_N="${PF_N:-1000}"
 PF_SAVE_FIGURE="${PF_SAVE_FIGURE:-false}"

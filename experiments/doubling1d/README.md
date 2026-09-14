@@ -1,10 +1,7 @@
-# Doubling1d Experiments
+# Doubling-angle experiment
 
-Typical entry points:
+Replot: `python scripts/reproduce_figures.py --dataset doubling1d` after extracting the results archive.
 
-```bash
-python train.py --dataset doubling1d --N 30 --loss_type es --device cuda --no_localization
-python gen_pf_results.py --dataset doubling1d --seed 42 --device cuda --pf_verification --pf_N 100000
-```
+Evaluate a released model: `python scripts/run_paper_evaluation.py --dataset doubling1d --model EtE-LRes --loss es --N 30 --allow-legacy-pf-cache` after extracting the doubling archive too. Four base checkpoints cover EtE-LRes/CorrTerms and ES/NL2 at epoch 500. Learned N values are 10, 30, 100, 300; benchmark comparisons extend to larger ensembles.
 
-Use `scripts/train_example.sh` as the public training template. Notebooks were removed from the final public tree.
+The observation is cos(2πx), sigma_y=0.2, with 64 test trajectories of 200 steps. Current metrics use unit-circle chordal geometry. The BPF reference is historical; see [provenance](../../docs/artifacts.md#reference-provenance).

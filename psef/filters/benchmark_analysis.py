@@ -2,7 +2,7 @@ import torch
 import math
 import time # For timing analysis steps
 from tqdm import tqdm
-from psef.filters.localization import dist2coeff, pairwise_distances
+from psef.filters.localization import pairwise_distances, dist2coeff
 # import matplotlib.pyplot as plt # Uncomment for plotting GC test or RMSEs
 
 # ##############################################################################
@@ -121,6 +121,9 @@ def robust_eigh(A, cond_threshold=1e6):
 
 from torch import vmap
 
+# Version 2 removes the per-particle epsilon that biased resampling and diagnostics.
+PF_WEIGHT_VERSION = 2
+
 def bootstrap_particle_filter_analysis(
     particles_forecast,      # (batch_size, N_particles, d_state)
     observation_y,           # (batch_size, d_obs) or (d_obs,)
@@ -128,15 +131,15 @@ def bootstrap_particle_filter_analysis(
     sigma_y,                 # float (std dev of observation noise)
     resampling_method="multinomial",
     resample_on_cpu=False,   # bool: If True, moves weight/index calculations to CPU
-    sigma_reg=None,          # float (std dev for regularization noise)
+    sigma_reg=None,          # compatibility: paper BPF has no resampling jitter
     use_half_precision=False,# bool: If True, use float16 to save memory
     max_chunk_size=5000,     # int: Max particles to process at once for non-matrix operators
     return_diagnostics=False,# bool: If True, also return PF weight/resampling diagnostics
 ):
     """
-    Performs an advanced batch analysis (update & resampling) for a Bootstrap Particle Filter.
-    This version is optimized for a linear observation_operator provided as a matrix
-    and includes a fix for float16 underflow during resampling.
+    Performs batch analysis (update & resampling) for the paper Bootstrap Particle Filter.
+    Likelihoods and weights use at least float32, including when particles use
+    float16. Diagnostics describe normalized weights before resampling.
 
     Args:
         particles_forecast (torch.Tensor): Forecasted particles of shape (batch_size, N_particles, d_state).
@@ -147,7 +150,7 @@ def bootstrap_particle_filter_analysis(
         sigma_y (float): Standard deviation of the observation noise.
         resampling_method (str): Resampling method, either "multinomial" or "systematic".
         resample_on_cpu (bool): If True, computes weights and indices on CPU to conserve GPU memory.
-        sigma_reg (float, optional): Std dev for regularization noise.
+        sigma_reg (None or 0): Compatibility argument; the paper uses no resampling jitter.
         use_half_precision (bool): If True, converts key tensors to float16.
         max_chunk_size (int): Max particles for vectorized call (only for callable operators).
 
@@ -161,6 +164,8 @@ def bootstrap_particle_filter_analysis(
                 - weight_entropy: Shannon entropy of weights [B]
                 - weight_abundance: exp(entropy), effective abundance/perplexity [B]
     """
+    if sigma_reg not in (None, 0.0):
+        raise ValueError("The paper BPF uses no resampling jitter; sigma_reg must be None or 0.")
     batch_size, N_particles, d_state = particles_forecast.shape
     device = particles_forecast.device
     original_dtype = particles_forecast.dtype
@@ -170,6 +175,7 @@ def bootstrap_particle_filter_analysis(
 
     # 1. Precision Handling
     compute_dtype = torch.float16 if use_half_precision else original_dtype
+    weight_dtype = torch.float64 if compute_dtype == torch.float64 else torch.float32
     particles_forecast = particles_forecast.to(compute_dtype)
     if observation_y is not None:
         observation_y = observation_y.to(compute_dtype)
@@ -188,65 +194,42 @@ def bootstrap_particle_filter_analysis(
             if H.shape[1] != d_state:
                 raise ValueError(f"Matrix shape mismatch: H requires {d_state} columns, but has {H.shape[1]}")
             y_forecast = particles_forecast @ H.T
-            diff_sq = ((obs_y_broadcastable - y_forecast) / sigma_y) ** 2
+            diff_sq = ((obs_y_broadcastable.to(weight_dtype) - y_forecast.to(weight_dtype)) / sigma_y) ** 2
             log_weights = -0.5 * torch.sum(diff_sq, dim=2)
         elif callable(observation_operator):
-            log_weights = torch.zeros(batch_size, N_particles, device=device, dtype=compute_dtype)
+            log_weights = torch.zeros(batch_size, N_particles, device=device, dtype=weight_dtype)
             vectorized_op = vmap(vmap(observation_operator))
             for i in range(0, N_particles, max_chunk_size):
                 chunk_end = min(i + max_chunk_size, N_particles)
                 particles_chunk = particles_forecast[:, i:chunk_end, :]
                 y_forecast_chunk = vectorized_op(particles_chunk)
-                diff_sq_chunk = ((obs_y_broadcastable - y_forecast_chunk) / sigma_y) ** 2
+                diff_sq_chunk = ((obs_y_broadcastable.to(weight_dtype) - y_forecast_chunk.to(weight_dtype)) / sigma_y) ** 2
                 log_weights[:, i:chunk_end] = -0.5 * torch.sum(diff_sq_chunk, dim=2)
         else:
             raise TypeError("observation_operator must be a callable or a torch.Tensor")
             
-        # print("\n--- [Method 1] Manual Calculation Diagnostics ---")
-        # max_log_w = torch.max(log_weights, dim=1, keepdim=True)[0]
-        # weights_unnormalized = torch.exp(log_weights - max_log_w)
-        # sum_weights = torch.sum(weights_unnormalized, dim=1, keepdim=True)
-
-        # # This is the key value that underflows to zero when N is large.
-        # # Let's check its average and minimum value across the batch.
-        # print(f"Manual 'sum_weights' (mean): {sum_weights.mean().item():.4e}")
-        # print(f"Manual 'sum_weights' (min):  {sum_weights.min().item():.4e}")
-
-        # # Your original logic with a fallback to uniform distribution
-        # weights_manual = torch.full((batch_size, N_particles), 1.0 / N_particles, device=device, dtype=compute_dtype)
-        # good_batches_mask = (sum_weights.squeeze(-1) > 1e-6)
-        # num_bad_batches = batch_size - torch.sum(good_batches_mask)
-
-        # # This tells you how many batches failed the underflow check
-        # print(f"Batches failing safety check (sum < 1e-6): {num_bad_batches.item()} / {batch_size}")
-
-        # if good_batches_mask.any():
-        #     normalized_w_good = weights_unnormalized[good_batches_mask] / sum_weights[good_batches_mask]
-        #     weights_manual[good_batches_mask] = normalized_w_good
-
-
-        # # --- Method 2: Log-Sum-Exp Calculation (The recommended, stable method) ---
-        # print("\n--- [Method 2] LogSumExp Calculation Diagnostics ---")
-        log_sum_w = torch.logsumexp(log_weights, dim=1, keepdim=True)
-        weights = torch.exp(log_weights - log_sum_w)
+        weights = torch.softmax(log_weights, dim=1)
 
     else:
-        weights = torch.full((batch_size, N_particles), 1.0 / N_particles, device=device, dtype=compute_dtype)
+        weights = torch.full((batch_size, N_particles), 1.0 / N_particles, device=device, dtype=weight_dtype)
 
-    # 3. Resampling (FIX APPLIED HERE)
-    # --- For numerical stability, cast weights to float32 for resampling calculations ---
+    if not torch.isfinite(weights).all():
+        raise ValueError("PF likelihoods cannot be normalized: check particles, observations, and sigma_y.")
+
+    # 3. Resampling. Do not add epsilon: N * eps is significant for large N.
+    # Out-of-place normalization also prevents mutations through .to() aliases.
     resample_device = torch.device("cpu") if resample_on_cpu else device
-    resample_dtype = torch.float32 # Use float32 to prevent underflow
+    resample_dtype = weight_dtype
     
     weights_resample = weights.to(device=resample_device, dtype=resample_dtype)
     
-    # Add a small epsilon to the weights to guarantee the sum is non-zero
-    weights_resample += torch.finfo(resample_dtype).eps
+    weights_resample = weights_resample / weights_resample.sum(dim=1, keepdim=True)
 
     if resampling_method == "multinomial":
         indices = torch.multinomial(weights_resample, N_particles, replacement=True)
     elif resampling_method == "systematic":
         cdf = torch.cumsum(weights_resample, dim=1)
+        cdf = cdf / cdf[:, -1:]
         cdf[:, -1] = 1.0
         u_start = torch.rand(batch_size, 1, device=resample_device, dtype=resample_dtype) / N_particles
         u_uniform_strata = torch.arange(N_particles, device=resample_device, dtype=resample_dtype) / N_particles
@@ -261,21 +244,20 @@ def bootstrap_particle_filter_analysis(
 
     diagnostics = None
     if return_diagnostics:
-        weights_diag = weights.to(dtype=torch.float32)
-        ess = 1.0 / torch.clamp(torch.sum(weights_diag * weights_diag, dim=1), min=torch.finfo(torch.float32).eps)
-        entropy = -torch.sum(weights_diag * torch.log(torch.clamp(weights_diag, min=torch.finfo(torch.float32).tiny)), dim=1)
-        abundance = torch.exp(entropy)
+        # Double-precision reductions keep million-particle diagnostics accurate.
+        weights_diag = weights.to(dtype=torch.float64)
+        weights_diag = weights_diag / weights_diag.sum(dim=1, keepdim=True)
+        ess = torch.sum(weights_diag.square(), dim=1).reciprocal().clamp(1.0, float(N_particles))
+        entropy = -torch.sum(weights_diag * torch.log(weights_diag.clamp_min(torch.finfo(torch.float64).tiny)), dim=1)
+        entropy = entropy.clamp(0.0, math.log(N_particles))
+        abundance = torch.exp(entropy).clamp(1.0, float(N_particles))
         diagnostics = {
-            "ess": ess,
-            "weight_entropy": entropy,
-            "weight_abundance": abundance,
+            "ess": ess.to(torch.float32),
+            "weight_entropy": entropy.to(torch.float32),
+            "weight_abundance": abundance.to(torch.float32),
         }
 
-    # 4. Regularization
-    if sigma_reg is not None and sigma_reg > 0:
-        particles_analysis += torch.randn_like(particles_analysis) * sigma_reg
-
-    # 5. Final Type Casting
+    # Final type casting
     if use_half_precision:
         particles_analysis = particles_analysis.to(original_dtype)
 
@@ -405,6 +387,30 @@ def _esrf_analysis( # Ensemble Randomized Square Root Filter (ETKF variant) - Ba
         sigma_y_sq_inv = (1.0 / sigma_y**2).view(-1, 1, 1) # (B,1,1) or (1,1,1)
     else: # scalar
         sigma_y_sq_inv = 1.0 / (sigma_y**2)
+
+    if AYf.shape[-1] == 1:
+        # For one observation C = (N-1) I + u u^T / sigma_y^2.
+        # Apply its inverse and symmetric inverse square root through this
+        # rank-one update, avoiding B x N x N matrices and an eigendecomposition.
+        # This is the same ETKF mean and symmetric ensemble transform below.
+        scaled_norm_sq = AYf.square().sum(dim=1, keepdim=True) * sigma_y_sq_inv
+        eigenvalue = N1_val + scaled_norm_sq
+        sqrt_eigenvalue = eigenvalue.sqrt()
+        cross_anomalies = AYf.transpose(-2, -1) @ Af
+        mean_a = mean_f + (
+            (obs_y_eff.unsqueeze(1) - mean_yf) * sigma_y_sq_inv / eigenvalue
+        ) * cross_anomalies
+        # Rationalizing (1 - sqrt(N1 / eigenvalue)) / ||u||^2 also
+        # handles constant observation ensembles without dividing by zero.
+        transform_coefficient = sigma_y_sq_inv / (
+            sqrt_eigenvalue * (sqrt_eigenvalue + math.sqrt(N1_val))
+        )
+        ensemble_a = mean_a + Af - (AYf * transform_coefficient) @ cross_anomalies
+        # Preserve robust_eigh's finite-input and condition-number cutoff.
+        condition_number = eigenvalue / N1_val
+        valid = torch.isfinite(condition_number) & (condition_number <= 1e6)
+        ensemble_a = torch.where(valid, ensemble_a, torch.full_like(ensemble_a, float('nan')))
+        return ensemble_a, None
 
     # C_tilde_sym: (B, N_ensemble, N_ensemble)
     # Original AYf @ AYf.T is (N_ens, N_y) @ (N_y, N_ens) -> (N_ens, N_ens)
@@ -573,111 +579,7 @@ def _letkf_analysis(
     ensemble_a = ensemble_a_mean_parts + ensemble_a_anom_parts
     return ensemble_a, None
 
-## iEnKS
-# def _ienks_analysis(
-#     ensemble_f,
-#     observation_y,
-#     observation_operator_ens,
-#     sigma_y,
-#     # --- Model specific args ---
-#     model_propagator,
-#     model_rhs,
-#     model_dt,
-#     # --- iEnKS hyperparameters ---
-#     upd_a='Sqrt', # <-- MODIFIED: Added update method selector
-#     Lag=1,
-#     nIter=10,
-#     wtol=1e-5,
-#     steps_between_analyses=5
-# ):
-#     """
-#     Function:
-#         Implements a batched Iterative Ensemble Kalman Smoother (iEnKS) analysis step.
-#     """
-#     B, N, D_state = ensemble_f.shape
-#     device = ensemble_f.device
-#     dtype = ensemble_f.dtype
-
-#     if observation_y.ndim == 1:
-#         y = observation_y.unsqueeze(0)
-#     else:
-#         y = observation_y
-
-#     N1 = N - 1
-#     X0, x0 = center_ensemble(ensemble_f)
-
-#     w = torch.zeros(B, N, 1, device=device, dtype=dtype)
-#     T = torch.eye(N, device=device, dtype=dtype).unsqueeze(0).expand(B, -1, -1)
-#     Tinv = torch.eye(N, device=device, dtype=dtype).unsqueeze(0).expand(B, -1, -1)
-#     D_pert = None # For PertObs method
-
-#     if isinstance(sigma_y, torch.Tensor) and sigma_y.ndim > 0:
-#         R_inv_sqrt = (1.0 / sigma_y).view(-1, 1, 1)
-#     else:
-#         R_inv_sqrt = 1.0 / sigma_y
-
-#     def propagate_ensemble_in_window(ens_in):
-#         ens_flat = ens_in.view(B * N, D_state)
-#         num_model_steps = Lag * steps_between_analyses
-#         propagated_ens = ens_flat
-#         for _ in range(num_model_steps):
-#             propagated_ens = model_propagator(lambda x: model_rhs(x), propagated_ens, model_dt)
-#         return propagated_ens.view(B, N, D_state)
-
-#     for iteration in range(nIter):
-#         E_iter = x0 + T @ X0 + (X0.transpose(-1, -2) @ w).transpose(-1, -2)
-#         E_fwd = propagate_ensemble_in_window(E_iter)
-#         Eo = observation_operator_ens(E_fwd)
-
-#         Y, xo_obs = center_ensemble(Eo)
-#         dy_eff = (y.unsqueeze(1) - xo_obs) * R_inv_sqrt
-#         Y_eff = Y * R_inv_sqrt
-#         za = float(N1)
-
-#         Y_iter = Tinv @ Y_eff
-
-#         # Unified Cow1 calculation for all methods
-#         C_tilde = (Y_iter @ Y_iter.transpose(-2, -1)) + za * torch.eye(N, device=device, dtype=dtype)
-#         eig_vals, U = torch.linalg.eigh(C_tilde)
-#         eig_vals_clamped = torch.clamp(eig_vals, min=1e-9)
-#         Cow1 = U @ torch.diag_embed(1.0 / eig_vals_clamped) @ U.transpose(-2, -1)
-
-#         # Gauss-Newton optimization for weights `w`
-#         grad_term = Y_iter @ dy_eff.transpose(-2, -1)
-#         grad = grad_term - za * w
-#         dw = Cow1 @ grad
-
-#         # MODIFIED: Update transform matrices T and Tinv based on the chosen method
-#         if "Sqrt" in upd_a:
-#             eig_vals_sqrt = torch.sqrt(eig_vals_clamped)
-#             T = U @ torch.diag_embed(1.0 / eig_vals_sqrt) @ U.transpose(-2,-1) * math.sqrt(N1)
-#             Tinv = U @ torch.diag_embed(eig_vals_sqrt) @ U.transpose(-2,-1) / math.sqrt(N1)
-#         elif "PertObs" in upd_a:
-#             if iteration == 0:
-#                 _D_pert = torch.randn_like(Y_eff)
-#                 D_pert = _D_pert - _D_pert.mean(dim=1, keepdim=True)
-#             gradT = -(Y_eff + D_pert) @ Y_iter.transpose(-2, -1) + N1 * (torch.eye(N, device=device) - T)
-#             T = T + gradT @ Cow1
-#             Tinv = torch.linalg.inv(T + 1)
-#         elif "Order1" in upd_a:
-#             gradT = -0.5 * Y_eff @ Y_iter.transpose(-2, -1) + N1 * (torch.eye(N, device=device) - T)
-#             T = T + gradT @ Cow1
-#             Tinv = torch.linalg.inv(T)
-#         else:
-#             raise NotImplementedError(f"Update type '{upd_a}' not implemented.")
-
-#         w_new = w + dw
-#         if ((w_new - w).norm(p=2, dim=1)**2 / N).mean() < wtol:
-#             w = w_new
-#             break
-#         w = w_new
-
-#     final_delta_mean = (X0.transpose(-2, -1) @ w).transpose(-1, -2)
-#     final_X_smoothed = T @ X0
-#     E_smoothed_at_start = x0 + final_delta_mean + final_X_smoothed
-
-#     return E_smoothed_at_start, None
-
+## Iterative ensemble Kalman filter
 def _ienks_analysis(
     ensemble_f,
     observation_y,
@@ -700,6 +602,8 @@ def _ienks_analysis(
     wtol=1e-5,
     steps_between_analyses=5
 ):
+    if upd_a not in {"PertObs", "Sqrt"}:
+        raise ValueError("IEnKF update must be PertObs or Sqrt.")
     B, N, D_state = ensemble_f.shape
     device = ensemble_f.device
     dtype = ensemble_f.dtype
@@ -882,9 +786,6 @@ def _ienks_analysis(
                     D_pert = _D_pert - _D_pert.mean(dim=1, keepdim=True)
                 gradT = -(Y_eff + D_pert) @ Y_iter.transpose(-2, -1) + N1 * (eye_N - T)
                 T = T + gradT @ Cow1
-            elif "Order1" in upd_a:
-                gradT = -0.5 * Y_eff @ Y_iter.transpose(-2, -1) + N1 * (eye_N - T)
-                T = T + gradT @ Cow1
             
             w_new = w + dw
             if ((w_new - w).norm(p=2, dim=1)**2 / N).mean() < wtol: w = w_new; break
@@ -953,9 +854,6 @@ def _ienks_analysis(
                         D_pert_local = _D_pert_local - _D_pert_local.mean(dim=1, keepdim=True)
                     gradT_k = -(Y_local_eff + D_pert_local) @ Y_iter_local.transpose(-2, -1) + N1 * (eye_N - T_k)
                     T_k = T_k + gradT_k @ Cow1
-                elif "Order1" in upd_a:
-                    gradT_k = -0.5 * Y_local_eff @ Y_iter_local.transpose(-2, -1) + N1 * (eye_N - T_k)
-                    T_k = T_k + gradT_k @ Cow1
                 
                 w_k_new = w_k + dw_k
                 if ((w_k_new - w_k).norm(p=2, dim=1)**2 / N).mean() < wtol: w_k = w_k_new; break
@@ -971,81 +869,6 @@ def _ienks_analysis(
 
 
 # EnKF analysis
-# def ensemble_kalman_filter_analysis(
-#     ensemble_f,             # (B, N_ensemble, d_state)
-#     observation_y,          # (B, d_obs) or (d_obs,) or None
-#     observation_operator_ens, # (B, N_ensemble, d_state) -> (B, N_ensemble, d_obs)
-#     sigma_y,                # scalar or (B,)
-#     method="EnKF-PertObs",
-#     inflation_factor=1.0,   # scalar
-#     # For EnKF-PertObs
-#     localization_matrix_Lxy=None, # (d_state, d_obs)
-#     localization_matrix_Lyy=None, # (d_obs, d_obs)
-#     # For LETKF
-#     localization_radius_letkf=None, # scalar
-#     coords_state_letkf=None,        # (d_state, D_coord)
-#     coords_obs_letkf=None,          # (d_obs, D_coord)
-#     domain_letkf=None,      # (D_coord,)
-#     # For iEnKS
-#     ienks_lag=1,
-#     ienks_niter=10,
-#     ienks_wtol=1e-5,
-#     model_args=None # Dict for model propagator info needed by iEnKS
-# ):
-#     """ Main dispatcher for ensemble Kalman filter analysis (Batched) """
-#     kalman_gain_or_transform = None
-#     ensemble_a_raw = None
-
-#     if observation_y is None: # No observation, forecast is analysis
-#         ensemble_a_raw = ensemble_f
-#     elif method == "EnKF-PertObs":
-#         ensemble_a_raw, kalman_gain_or_transform = _enkf_pert_obs_analysis(
-#             ensemble_f, observation_y, observation_operator_ens, sigma_y,
-#             localization_matrix_Lxy, localization_matrix_Lyy
-#         )
-#     elif method == "ESRF": # ETKF variant
-#         ensemble_a_raw, kalman_gain_or_transform = _esrf_analysis(
-#             ensemble_f, observation_y, observation_operator_ens, sigma_y
-#         )
-#     elif method == "LETKF":
-#         if localization_radius_letkf is None or \
-#            coords_state_letkf is None or \
-#            coords_obs_letkf is None:
-#             raise ValueError("LETKF requires localization_radius, coords_state, and coords_obs.")
-#         ensemble_a_raw, kalman_gain_or_transform = _letkf_analysis(
-#             ensemble_f, observation_y, observation_operator_ens, sigma_y,
-#             localization_radius_letkf, coords_state_letkf,
-#             coords_obs_letkf, domain_letkf
-#         )
-#     elif method.startswith("iEnKS-"):
-#         if model_args is None:
-#             raise ValueError("iEnKS methods require 'model_args' dictionary.")
-        
-#         # Extract update type from method name, e.g., "iEnKS-Sqrt" -> "Sqrt"
-#         try:
-#             update_type = method.split('-', 1)[1]
-#         except IndexError:
-#             raise ValueError(f"Invalid iEnKS method format: {method}. Expected 'iEnKS-UpdateType'.")
-
-#         ensemble_a_raw, kalman_gain_or_transform = _ienks_analysis(
-#             ensemble_f, observation_y, observation_operator_ens, sigma_y,
-#             model_propagator=model_args['propagator'],
-#             model_rhs=model_args['rhs'],
-#             model_dt=model_args['dt'],
-#             steps_between_analyses=model_args['steps_between_analyses'],
-#             upd_a=update_type, # Pass the extracted update type
-#             Lag=ienks_lag,
-#             nIter=ienks_niter,
-#             wtol=ienks_wtol,
-#         )
-#     else:
-#         raise ValueError(f"Unknown EnKF method: {method}")
-
-#     # Apply inflation to the raw analysis ensemble
-#     ensemble_analysis = apply_inflation(ensemble_a_raw, inflation_factor)
-
-#     return ensemble_analysis, kalman_gain_or_transform
-
 def ensemble_kalman_filter_analysis(
     ensemble_f,                 # (B, N_ensemble, d_state)
     observation_y,              # (B, d_obs) or (d_obs,) or None
@@ -1096,7 +919,7 @@ def ensemble_kalman_filter_analysis(
             localization_radius, coords_state,
             coords_obs, localization_domain
         )
-    elif method.startswith("iEnKS-"):
+    elif method in {"iEnKS-PertObs", "iEnKS-Sqrt"}:
         if model_args is None:
             raise ValueError("iEnKS methods require 'model_args' dictionary.")
         
@@ -1133,324 +956,3 @@ def ensemble_kalman_filter_analysis(
     ensemble_analysis = apply_inflation(ensemble_a_raw, inflation_factor)
 
     return ensemble_analysis, kalman_gain_or_transform
-
-# ##############################################################################
-# # Lorenz 96 and RK4 for Testing
-# ##############################################################################
-def lorenz96_rhs(x, F=8):
-    """
-    Calculates the RHS of the Lorenz 96 equations.
-    x can be a 1D tensor (D_state,) or a 2D tensor (batch_size, D_state).
-    F is a scalar forcing term.
-    """
-    D = x.shape[-1] # Works for both 1D and 2D x
-
-    # Efficiently calculate indices for all D components
-    # Indices are relative to the current component 'k'
-    # x_k-2, x_k-1, x_k, x_k+1
-    # For dxdt[k] = (x[k+1] - x[k-2]) * x[k-1] - x[k] + F
-
-    # Create rolled versions of x for vectorized computation
-    # x_m2 means x[(i-2+D)%D] for each i
-    # x_m1 means x[(i-1+D)%D] for each i
-    # x_p1 means x[(i+1)%D] for each i
-    x_m2 = torch.roll(x, shifts=2, dims=-1)
-    x_m1 = torch.roll(x, shifts=1, dims=-1)
-    x_p1 = torch.roll(x, shifts=-1, dims=-1)
-
-    dxdt = (x_p1 - x_m2) * x_m1 - x + F
-    return dxdt
-
-# def lorenz63_rhs(x, sigma=10.0, rho=28.0, beta=8.0/3.0):
-#     """
-#     # Function: Calculates the RHS of the Lorenz 63 equations.
-#     # ---
-#     # Input:
-#     #   x (torch.Tensor): State tensor of shape (batch_size, 3) or (3,).
-#     #   sigma, rho, beta (float): Lorenz 63 parameters.
-#     # ---
-#     # Output:
-#     #   torch.Tensor: The derivatives (dx/dt, dy/dt, dz/dt) with the same shape as x.
-#     """
-#     # Unpack state variables
-#     x_val = x[..., 0]
-#     y_val = x[..., 1]
-#     z_val = x[..., 2]
-
-#     # Lorenz 63 equations
-#     dxdt = sigma * (y_val - x_val)
-#     dydt = x_val * (rho - z_val) - y_val
-#     dzdt = x_val * y_val - beta * z_val
-
-#     # Stack the results back into a tensor of the same shape as the input
-#     return torch.stack([dxdt, dydt, dzdt], dim=-1)
-
-def rk4_step(rhs_func, x, t, dt):
-    """
-    Performs one RK4 step.
-    x can be (D_state,) or (batch_size, D_state).
-    rhs_func is compatible with batched x.
-    """
-    k1 = rhs_func(x)
-    k2 = rhs_func(x + 0.5 * dt * k1)
-    k3 = rhs_func(x + 0.5 * dt * k2)
-    k4 = rhs_func(x + dt * k3)
-    x_next = x + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
-    return x_next
-
-class Lorenz63:
-    """
-    Function:
-        Implements the Lorenz 63 model with an RK4 stepper.
-    """
-    def __init__(self, sigma=10.0, rho=28.0, beta=8./3.):
-        self.sigma = sigma
-        self.rho = rho
-        self.beta = beta
-
-    def _rhs(self, x):
-        """
-        Function:
-            Computes the right-hand side of the Lorenz 63 equations.
-        Input:
-            x (torch.Tensor): State vector(s) of shape [N, 3] or [3]. It can handle batches, e.g., [B*N, 3].
-        Output:
-            torch.Tensor: The derivative dx/dt for each state vector.
-        """
-        is_1d = x.ndim == 1
-        if is_1d:
-            x = x.unsqueeze(0)
-        
-        dxdt = torch.zeros_like(x)
-        dxdt[:, 0] = self.sigma * (x[:, 1] - x[:, 0])
-        dxdt[:, 1] = x[:, 0] * (self.rho - x[:, 2]) - x[:, 1]
-        dxdt[:, 2] = x[:, 0] * x[:, 1] - self.beta * x[:, 2]
-        
-        return dxdt.squeeze(0) if is_1d else dxdt
-
-    def step(self, rhs_func, x, t, dt):
-        """
-        Function:
-            Advances the model state by one time step using RK4.
-        Input:
-            rhs_func (callable): The right-hand side function.
-            x (torch.Tensor): Current state vector(s).
-            dt (float): Time step size.
-        Output:
-            torch.Tensor: State vector(s) at the next time step.
-        """
-        k1 = rhs_func(x)
-        k2 = rhs_func(x + dt * k1 / 2)
-        k3 = rhs_func(x + dt * k2 / 2)
-        k4 = rhs_func(x + dt * k3)
-        return x + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
-    
-# ##############################################################################
-# # Main Test Script
-# ##############################################################################
-if __name__ == '__main__':
-    import argparse
-    # --- 0. Command-Line Argument Parser
-    # Setup argument parser to select DA methods to run.
-    parser = argparse.ArgumentParser(description="Run Data Assimilation Benchmark")
-    parser.add_argument(
-        '--methods', 
-        nargs='+', 
-        # default=['iEnKS-PertObs', 'iEnKS-Sqrt', 'iEnKS-Order1'], # Default methods to run
-        default=['iEnKS-PertObs'], # Default methods to run
-        choices=['BPF', 'EnKF-PO', 'ESRF', 'iEnKS-PertObs', 'iEnKS-Sqrt', 'iEnKS-Order1'],
-        help='A list of DA methods to run.'
-    )
-    args = parser.parse_args()
-    methods_to_run = args.methods
-    print(f"Running selected methods: {methods_to_run}")
-    
-    torch.manual_seed(0)
-    torch.cuda.manual_seed(0)
-    
-    # -- 1. Experiment Setup
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    # device = 'cpu'
-    dtype = torch.float32
-    print(f"Using device: {device}, dtype: {dtype}")
-
-    # --- System and DA Parameters ---
-    lorenz_model = Lorenz63()
-    dt = 0.03
-    obs_every = 5
-    total_obs = 500
-    n_steps = total_obs * obs_every
-    batch_size = 32
-    
-    params = {
-        'N': 10,
-        'Lag': 1,
-        'nIter': 10,
-        'wtol': 1e-5,
-        'infl': 1.08,
-        'obs_noise_std': 1.0,
-        'model_noise_std': 1e-2
-    }
-    
-    # --- Observation Setup ---
-    obs_inds = [0] # Observe only the 'x' variable
-    obs_operator = lambda x: x[..., obs_inds]
-    l63_rhs_func = lambda x: lorenz_model._rhs(x)
-    rk4_stepper = lambda rhs, x, t, dt: lorenz_model.step(rhs, x, t, dt)
-
-    print("Generating true state with model spin-up...")
-    x_spinup = torch.randn(batch_size, 3, device=device, dtype=torch.float32)
-    num_spinup_steps = 2000
-    for _ in range(num_spinup_steps):
-        x_spinup = rk4_stepper(l63_rhs_func, x_spinup, None, dt)
-    print("Spin-up complete.")
-
-    print("Generating full true trajectory batch...")
-    x_true = torch.zeros((batch_size, n_steps + 1, 3), device=device, dtype=torch.float32)
-    x_true[:, 0] = x_spinup
-    for i in range(n_steps):
-        x_true[:, i+1] = rk4_stepper(l63_rhs_func, x_true[:, i], None, dt)
-
-    obs_time_indices = torch.arange(0, n_steps + 1, obs_every)
-    xx_true_obs = x_true[:, obs_time_indices]
-    
-    true_obs_vals = xx_true_obs[:, :, obs_inds]
-    yy = true_obs_vals + torch.randn_like(true_obs_vals) * params['obs_noise_std']
-    
-    # -- 3. Initialize Ensembles for All Methods
-    print("Initializing ensembles for selected methods...")
-    # All methods start from the same initial state
-    initial_true_state_b = xx_true_obs[:, 0, :].unsqueeze(1)
-    noise = torch.randn(batch_size, params['N'], 3, device=device) * 1.0
-    initial_ensemble = initial_true_state_b + noise
-
-    # Initialize dictionaries for results and ensembles based on selected methods
-    results_rmse = {method: [] for method in methods_to_run}
-    analysis_times = {method: [] for method in methods_to_run}
-    ensemble_states = {method: initial_ensemble.clone() for method in methods_to_run}
-
-    # -- 4. Run Assimilation Loop
-    print(f"Running {total_obs} analysis cycles...")
-    for ko in tqdm(range(total_obs), desc="DA Benchmark"):
-        
-        # --- A: Standard Filter Implementations ---
-        # 1. Forecast step for filters
-        filter_forecasts = {}
-        for name in methods_to_run:
-            # Skip iEnKS here, as its forecast logic is handled differently
-            if name.startswith('iEnKS'):
-                continue
-            
-            ens = ensemble_states[name]
-            ens_flat = ens.view(-1, 3) # Shape: [batch_size * N, 3]
-            for _ in range(obs_every):
-                ens_flat = rk4_stepper(l63_rhs_func, ens_flat, None, dt)
-            forecast = ens_flat.view(batch_size, params['N'], 3) 
-            forecast += torch.randn_like(forecast) * params['model_noise_std']
-            filter_forecasts[name] = forecast
-
-        # 2. Analysis step for filters
-        y_current = yy[:, ko, :]
-
-        if 'BPF' in methods_to_run:
-            start_time = time.perf_counter()
-            analysis_bpf = bootstrap_particle_filter_analysis(
-                filter_forecasts["BPF"], y_current, obs_operator, params['obs_noise_std'], resampling_method="systematic"
-            )
-            analysis_times["BPF"].append(time.perf_counter() - start_time)
-            results_rmse["BPF"].append(torch.sqrt(torch.mean((analysis_bpf.mean(dim=1) - xx_true_obs[:, ko, :])**2, dim=-1)).cpu())
-            ensemble_states["BPF"] = analysis_bpf
-
-        common_enkf_args = {
-            "observation_y": y_current,
-            "observation_operator_ens": obs_operator,
-            "sigma_y": params['obs_noise_std'],
-            "sigma_v": params['model_noise_std'],
-            "inflation_factor": params['infl']
-        }
-        
-        if 'EnKF-PO' in methods_to_run:
-            start_time = time.perf_counter()
-            analysis_enkf_po, _ = ensemble_kalman_filter_analysis(filter_forecasts["EnKF-PO"], method="EnKF-PertObs", **common_enkf_args)
-            analysis_times["EnKF-PO"].append(time.perf_counter() - start_time)
-            results_rmse["EnKF-PO"].append(torch.sqrt(torch.mean((analysis_enkf_po.mean(dim=1) - xx_true_obs[:, ko, :])**2, dim=-1)).cpu())
-            ensemble_states["EnKF-PO"] = analysis_enkf_po
-
-        if 'ESRF' in methods_to_run:
-            start_time = time.perf_counter()
-            analysis_esrf, _ = ensemble_kalman_filter_analysis(filter_forecasts["ESRF"], method="ESRF", **common_enkf_args)
-            analysis_times["ESRF"].append(time.perf_counter() - start_time)
-            results_rmse["ESRF"].append(torch.sqrt(torch.mean((analysis_esrf.mean(dim=1) - xx_true_obs[:, ko, :])**2, dim=-1)).cpu())
-            ensemble_states["ESRF"] = analysis_esrf
-
-        # --- B: iEnKS Implementation (Smoother Logic) ---
-        ienks_methods = [m for m in methods_to_run if m.startswith('iEnKS-')]
-
-        if ienks_methods:
-            # This setup is common for all iEnKS methods
-            k_start = max(0, ko - params['Lag'])
-            
-            model_args_ienks = {
-                "propagator": rk4_stepper,
-                "rhs": l63_rhs_func,
-                "dt": dt,
-                "steps_between_analyses": obs_every,
-            }
-
-            # Loop through each specific iEnKS method (e.g., iEnKS-Sqrt, iEnKS-PertObs)
-            for method_name in ienks_methods:
-                # 1. Analysis step for the specific iEnKS method
-                start_time = time.perf_counter()
-                E_smoothed_at_start, _ = ensemble_kalman_filter_analysis(
-                    ensemble_f=ensemble_states[method_name], # Use the forecast for this method
-                    observation_y=y_current,
-                    observation_operator_ens=obs_operator,
-                    sigma_y=params['obs_noise_std'],
-                    sigma_v=params['model_noise_std'],
-                    # sigma_v=0,
-                    method=method_name, # Pass the specific method name
-                    inflation_factor=params['infl'],
-                    ienks_lag=(ko - k_start),
-                    ienks_niter=params['nIter'],
-                    ienks_wtol=params['wtol'],
-                    model_args=model_args_ienks
-                )
-                analysis_times[method_name].append(time.perf_counter() - start_time)
-
-                # 2. Propagate smoothed state to current time `ko` for RMSE calculation
-                E_analysis_at_ko = E_smoothed_at_start.clone()
-                num_steps_to_propagate = (ko - k_start) * obs_every
-                if num_steps_to_propagate > 0:
-                    E_flat = E_analysis_at_ko.view(-1, 3)
-                    for _ in range(num_steps_to_propagate):
-                        E_flat = rk4_stepper(l63_rhs_func, E_flat, None, dt)
-                    E_analysis_at_ko = E_flat.view(batch_size, params['N'], 3)
-                
-                # Store results for the current method
-                rmse = torch.sqrt(torch.mean((E_analysis_at_ko.mean(dim=1) - xx_true_obs[:, ko, :])**2, dim=-1))
-                results_rmse[method_name].append(rmse.cpu())
-
-                # 3. Create the forecast for the *next* cycle's window start
-                E_flat_next = E_smoothed_at_start.view(-1, 3)
-                for _ in range(obs_every):
-                    E_flat_next = rk4_stepper(l63_rhs_func, E_flat_next, None, dt)
-                forecast_next = E_flat_next.view(batch_size, params['N'], 3)
-                
-                # Add model noise for the next forecast
-                forecast_next += torch.randn_like(forecast_next) * params['model_noise_std']
-                
-                # Update the state for the current method
-                ensemble_states[method_name] = forecast_next
-
-
-    # -- 5. Final Results
-    print("\n--- Final Average Metrics (Stable Period) ---")
-    for method_name in methods_to_run:
-        rmse_tensor = torch.stack(results_rmse[method_name])
-        time_tensor = torch.tensor(analysis_times[method_name])
-        print("RMSE tensor shape:", rmse_tensor.shape)
-        stable_start_idx = 0
-        rmse_mean = rmse_tensor[stable_start_idx:, :].mean().item() 
-        avg_time = time_tensor[stable_start_idx:].mean().item() 
-        
-        print(f"{method_name:<8s}: Avg. Time: {avg_time:.6f} s | Mean RMSE (stable): {rmse_mean:.4f}")

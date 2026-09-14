@@ -1,6 +1,89 @@
 import torch
+import math
 
-def compute_es(ens_states, true_states, norm_p=1):
+PAPER_LOSSES = ("es", "es_unbiased", "l2", "nl2")
+
+__all__ = [
+    "PAPER_LOSSES",
+    "scoring_loss",
+    "energy_score",
+    "compute_loss",
+    "compute_es",
+    "compute_es_unbiased",
+    "compute_circle_energy_score",
+    "compute_circle_energy_distance",
+    "compute_biased_energy_distance",
+    "compute_quantile_crps_1d",
+    "compute_projected_quantile_crps",
+    "compute_projected_quantile_crps_components",
+    "compute_variogram_score",
+    "compute_vs",
+    "compute_ensemble_rank_histogram",
+    "summarize_rank_histogram_counts_by_dim",
+    "summarize_rank_histogram_counts_by_trajectory",
+    "unit_circle_embedding",
+    "wasserstein2_multivariate_gaussian",
+]
+
+
+def _validate_loss_name(loss):
+    if loss not in PAPER_LOSSES:
+        raise ValueError(
+            f"Unsupported training loss {loss!r}; choose one of {PAPER_LOSSES}. "
+            "Evaluation diagnostics are not training objectives."
+        )
+
+
+def scoring_loss(ensemble, target, loss="es", *, geometry="euclidean", reduction="mean"):
+    """Evaluate one of the paper's training objectives on an ensemble batch.
+
+    ``ensemble`` has shape ``[B, N, D]`` and ``target`` has shape ``[B, D]``.
+    ``es`` is the energy score of the empirical ensemble, ``es_unbiased``
+    uses the appendix's off-diagonal spread normalization, and ``l2`` and
+    ``nl2`` compare the ensemble mean with the target. NL2 divides each
+    squared error by the target's squared norm plus ``1e-8``.
+
+    For ES on modulo-one scalar angles, use ``geometry="circle"`` to use
+    unit-circle chord distances. L2 and NL2 always use the supplied state
+    coordinates, matching the training objectives in the paper.
+    ``reduction="none"`` returns one value per batch element.
+    """
+    _validate_loss_name(loss)
+    if geometry not in {"euclidean", "circle"}:
+        raise ValueError("geometry must be 'euclidean' or 'circle'.")
+    if reduction not in {"none", "mean", "sum"}:
+        raise ValueError("reduction must be 'none', 'mean', or 'sum'.")
+    if ensemble.ndim != 3 or target.ndim != 2:
+        raise ValueError("Expected ensemble [B,N,D] and target [B,D].")
+    if target.shape != (ensemble.shape[0], ensemble.shape[2]):
+        raise ValueError("Ensemble and target batch and state dimensions must match.")
+    if any(size == 0 for size in ensemble.shape):
+        raise ValueError("Ensemble batch, member, and state dimensions must be nonempty.")
+    if geometry == "circle" and ensemble.shape[-1] != 1:
+        raise ValueError("Circle geometry requires scalar angle states.")
+
+    if loss in {"es", "es_unbiased"}:
+        score = compute_es_unbiased if loss == "es_unbiased" else compute_es
+        values = score(ensemble.unsqueeze(0), target.unsqueeze(0), geometry=geometry)[0]
+    else:
+        values = (ensemble.mean(dim=1) - target).square().sum(dim=-1)
+        if loss == "nl2":
+            values = values / (target.square().sum(dim=-1) + 1e-8)
+
+    if reduction == "none":
+        return values
+    return values.sum() if reduction == "sum" else values.mean()
+
+
+def energy_score(ensemble, target, *, unbiased=False, geometry="euclidean", reduction="mean"):
+    """Energy score for ``[B,N,D]`` ensembles; see :func:`scoring_loss`."""
+    return scoring_loss(
+        ensemble, target, "es_unbiased" if unbiased else "es",
+        geometry=geometry, reduction=reduction,
+    )
+
+
+def compute_es(ens_states, true_states, norm_p=1, geometry=None):
     """
     Computes the Energy Score (ES).
     ES(F, y) = E_F[||X - y||^norm_p] - (1/2) * E_F[||X - X'||^norm_p]
@@ -14,10 +97,12 @@ def compute_es(ens_states, true_states, norm_p=1):
     Returns:
         torch.Tensor: Energy Score. Shape: [T, B].
     """
+    if geometry == "circle":
+        return compute_circle_energy_score(ens_states, true_states, norm_p=norm_p)
     T, B, N, D = ens_states.shape
 
-    if N <= 1: # ES is not well-defined or is trivially zero for N <= 1.
-        return torch.zeros(T, B, device=ens_states.device, dtype=ens_states.dtype)
+    if N == 0:
+        raise ValueError("Energy Score requires at least one ensemble member.")
 
     # First term: E_F[||X - y||^norm_p]
     # Approximate E_F by averaging over ensemble members.
@@ -42,138 +127,25 @@ def compute_es(ens_states, true_states, norm_p=1):
     es = term_obs - 0.5 * term_pair_expectation  # Shape: [T, B]
     return es
 
-def compute_root_mean_variance(ens_states, unbiased=False, eps=1e-8):
+def compute_quantile_crps_1d(ens_samples, truth_quantiles, quantile_probs, geometry=None):
     """
-    Computes root mean variance (RMV) of an ensemble.
+    Compute rooted 1D energy distance from quantile-encoded truth.
 
-    RMV_t,b = sqrt( mean_d Var_n[ X_t,b,n,d ] )
-
-    Args:
-        ens_states (torch.Tensor): Ensemble predictions. Shape: [T, B, N, D].
-        unbiased (bool): Use unbiased variance estimate across ensemble members.
-        eps (float): Numerical floor before sqrt.
-
-    Returns:
-        torch.Tensor: RMV per (T, B). Shape: [T, B].
-    """
-    if ens_states.ndim != 4:
-        raise ValueError(f"ens_states must have shape [T, B, N, D], got {tuple(ens_states.shape)}")
-
-    T, B, N, _ = ens_states.shape
-    if N <= 1:
-        return torch.zeros(T, B, device=ens_states.device, dtype=ens_states.dtype)
-
-    ens_var = torch.var(ens_states, dim=2, unbiased=unbiased)  # [T, B, D]
-    mean_var = torch.mean(ens_var, dim=-1)                     # [T, B]
-    return torch.sqrt(torch.clamp(mean_var, min=eps))
-
-
-def compute_spread_error_ratio(ens_states, true_states, unbiased=False, eps=1e-8):
-    """
-    Computes spread-error ratio (SER) per (T, B).
-
-    SER_t,b = RMV_t,b / RMSE_t,b,
-    where RMSE_t,b is based on ensemble mean error against truth.
-
-    Args:
-        ens_states (torch.Tensor): Ensemble predictions. Shape: [T, B, N, D].
-        true_states (torch.Tensor): Ground truth. Shape: [T, B, D].
-        unbiased (bool): Use unbiased variance estimate for RMV.
-        eps (float): Numerical stabilizer.
-
-    Returns:
-        torch.Tensor: SER per (T, B). Shape: [T, B].
-    """
-    if ens_states.ndim != 4 or true_states.ndim != 3:
-        raise ValueError(
-            f"Expected ens_states [T,B,N,D] and true_states [T,B,D], got "
-            f"{tuple(ens_states.shape)} and {tuple(true_states.shape)}"
-        )
-
-    spread = compute_root_mean_variance(ens_states, unbiased=unbiased, eps=eps)  # [T, B]
-    ens_mean = torch.mean(ens_states, dim=2)                                      # [T, B, D]
-    err = torch.sqrt(torch.mean((ens_mean - true_states) ** 2, dim=-1) + eps)     # [T, B]
-    return spread / (err + eps)
-
-
-def compute_spread_error_ratio_minus_1(ens_states, true_states, unbiased=False, eps=1e-8):
-    """
-    Computes |SER - 1| per (T, B), where SER is the spread-error ratio.
-
-    This preserves the per-step difference from ideal calibration before any
-    temporal averaging is applied.
-
-    Args:
-        ens_states (torch.Tensor): Ensemble predictions. Shape: [T, B, N, D].
-        true_states (torch.Tensor): Ground truth. Shape: [T, B, D].
-        unbiased (bool): Use unbiased variance estimate for RMV.
-        eps (float): Numerical stabilizer.
-
-    Returns:
-        torch.Tensor: |SER - 1| per (T, B). Shape: [T, B].
-    """
-    ser = compute_spread_error_ratio(
-        ens_states=ens_states,
-        true_states=true_states,
-        unbiased=unbiased,
-        eps=eps,
-    )
-    return torch.abs(ser - 1.0)
-
-
-def sample_projection_directions(state_dim, num_projections, device=None, dtype=None, seed=None):
-    """
-    Sample fixed projection directions on the unit sphere for rank-hist evaluation.
-
-    Args:
-        state_dim (int): State dimension D.
-        num_projections (int): Number of projection directions P.
-        device: Torch device for returned tensor.
-        dtype: Torch dtype for returned tensor.
-        seed (int or None): Optional deterministic seed.
-
-    Returns:
-        torch.Tensor: Projection directions with shape [P, D].
-    """
-    if state_dim <= 0:
-        raise ValueError(f"state_dim must be positive, got {state_dim}")
-    if num_projections <= 0:
-        raise ValueError(f"num_projections must be positive, got {num_projections}")
-
-    if dtype is None:
-        dtype = torch.float32
-    if device is None:
-        device = torch.device("cpu")
-
-    if state_dim == 1:
-        return torch.ones((num_projections, 1), device=device, dtype=dtype)
-
-    cpu_gen = None
-    if seed is not None:
-        cpu_gen = torch.Generator(device="cpu")
-        cpu_gen.manual_seed(int(seed))
-
-    dirs_cpu = torch.randn((num_projections, state_dim), generator=cpu_gen, device="cpu", dtype=torch.float32)
-    dirs_cpu = dirs_cpu / torch.clamp(torch.norm(dirs_cpu, dim=1, keepdim=True), min=1e-12)
-    return dirs_cpu.to(device=device, dtype=dtype)
-
-
-def compute_quantile_crps_1d(ens_samples, truth_quantiles, quantile_probs):
-    """
-    Compute 1D distribution-vs-distribution CRPS divergence from quantile-encoded truth.
-
-    This computes:
-        E|X - Y| - 0.5 E|X - X'| - 0.5 E|Y - Y'|
+    This first computes:
+        D = E|X - Y| - 0.5 E|X - X'| - 0.5 E|Y - Y'|
     where X, X' are empirical ensemble samples and Y, Y' are from the truth distribution
-    represented by quantiles Q(p). The truth expectations are approximated with quadrature
-    weights derived from `quantile_probs`.
+    represented by quantiles Q(p), then returns ``sqrt(2*D)``. The truth
+    expectations are approximated with quadrature weights derived from
+    `quantile_probs`.
+
+    With ``geometry='circle'``, the cached values remain angular quantiles,
+    but all distances use their 2D unit-circle embeddings. The result is
+    chordal ED rather than a scalar CRPS or a sliced ED; no new PF run is needed.
 
     Equivalences (1D):
-    - This quantity equals 0.5 * Energy Distance:
-        ED(F, G) = 2 E|X-Y| - E|X-X'| - E|Y-Y'|.
-    - In 1D, ED(F, G) = 2 * integral_{R} (F(z) - G(z))^2 dz, so this function is also
-      the 1D Cramer distance integral_{R} (F(z) - G(z))^2 dz.
-      (This differs from the classical Cramer-von Mises form that is weighted by dH.)
+    - ``D = integral_R (F(z) - G(z))^2 dz``.
+    - The returned value is the rooted energy distance
+      ``sqrt(2 * integral_R (F(z) - G(z))^2 dz)``.
 
     Args:
         ens_samples (torch.Tensor): Shape [..., N], ensemble samples.
@@ -181,7 +153,7 @@ def compute_quantile_crps_1d(ens_samples, truth_quantiles, quantile_probs):
         quantile_probs (torch.Tensor): Shape [K], quantile levels in [0, 1].
 
     Returns:
-        torch.Tensor: Shape [...], non-negative divergence values (NaN where inputs are invalid).
+        torch.Tensor: Shape [...], rooted energy distances (NaN where inputs are invalid).
     """
     if ens_samples.ndim < 1 or truth_quantiles.ndim < 1:
         raise ValueError("ens_samples and truth_quantiles must have at least 1 dimension.")
@@ -229,6 +201,12 @@ def compute_quantile_crps_1d(ens_samples, truth_quantiles, quantile_probs):
         else:
             quad_w = torch.full_like(probs_sorted, 1.0 / float(max(k, 1)))
 
+    if geometry == "circle":
+        energy_distance = compute_circle_energy_distance(
+            ens_safe.unsqueeze(-1), q_safe.unsqueeze(-1), weights_y=quad_w
+        )
+        return energy_distance.masked_fill(~valid, float("nan"))
+
     # E|X-Y| using weighted truth quantile support.
     term_xy_by_q = torch.abs(ens_safe.unsqueeze(-1) - q_safe.unsqueeze(-2)).mean(dim=-2)  # [..., K]
     w_shape = [1] * (term_xy_by_q.ndim - 1) + [k]
@@ -244,11 +222,13 @@ def compute_quantile_crps_1d(ens_samples, truth_quantiles, quantile_probs):
     w_j = quad_w.view(*([1] * (q_pair.ndim - 2)), 1, k)
     term_yy = 0.5 * torch.sum(q_pair * (w_i * w_j), dim=(-2, -1))  # [...]
 
-    # 1D identity: this equals 0.5 * ED(F, G), i.e. integral (F-G)^2 dz.
+    # In 1D, this divergence equals integral (F-G)^2 dz. Restore the
+    # conventional rooted energy-distance scale before projection averaging.
     crps_div = term_xy - term_xx - term_yy
     crps_div = torch.clamp(crps_div, min=0.0)
-    crps_div = crps_div.masked_fill(~valid, float("nan"))
-    return crps_div
+    energy_distance = torch.sqrt(2.0 * crps_div)
+    energy_distance = energy_distance.masked_fill(~valid, float("nan"))
+    return energy_distance
 
 
 def compute_projected_quantile_crps_components(
@@ -260,6 +240,7 @@ def compute_projected_quantile_crps_components(
     pca_projection_offsets=None,
     max_state_dims=3,
     max_pca_dims=3,
+    geometry=None,
 ):
     """
     Compute projected CRPS divergence components over:
@@ -303,6 +284,23 @@ def compute_projected_quantile_crps_components(
     T, B, _, D = ens_states.shape
     state_scores = []
     pca_scores = []
+
+    if geometry == "circle":
+        if D != 1 or state_truth_quantiles.shape[2] != 1:
+            raise ValueError("Circle quantile ED requires scalar angular states and quantiles.")
+        score = compute_quantile_crps_1d(
+            ens_states[..., 0], state_truth_quantiles[:, :, 0, :],
+            quantile_probs, geometry="circle",
+        )
+        # Raw-angle PCA quantiles do not describe circle-coordinate
+        # projections. The legacy SED field stores one full chordal ED.
+        return {
+            "state_scores": score.unsqueeze(0),
+            "pca_scores": torch.empty((0, T, B), device=score.device, dtype=score.dtype),
+            "state_mean": score,
+            "pca_mean": torch.full_like(score, float("nan")),
+            "overall_mean": score,
+        }
 
     n_state_dims = min(int(max_state_dims), D, int(state_truth_quantiles.shape[2]))
     for d_idx in range(n_state_dims):
@@ -441,38 +439,42 @@ def compute_projected_quantile_crps(
 def compute_ensemble_rank_histogram(
     ens_states,
     true_states,
-    projection_directions=None,
-    num_projections=8,
     tie_break="random",
     seed=0,
+    return_rank_events=False,
 ):
     """
-    Compute rank histogram statistics for ensemble calibration checks.
+    Compute component-wise rank histogram statistics for ensemble calibration checks.
 
     Procedure:
-    1. Project high-dimensional ensemble and truth to 1D using fixed directions.
-    2. Compute rank r = # {x_n < y} in each projected sample (with tie handling).
-    3. Aggregate counts over all (time, batch, projection). Rank bins are 0..N.
+    1. Treat each state dimension as its own 1D rank-histogram component.
+    2. Compute rank r_d = # {x_{n,d} < y_d} in each sample (with tie handling).
+    3. Compute RHVar for each state dimension, then average those variances.
 
     Args:
         ens_states (torch.Tensor): Ensemble predictions [T, B, N, D].
         true_states (torch.Tensor): Truth [T, B, D].
-        projection_directions (torch.Tensor or None): [P, D]. If None, sampled internally.
-        num_projections (int): Used only when projection_directions is None.
         tie_break (str): "random" or "midpoint" for ties.
-        seed (int): RNG seed for random tie-breaking and direction sampling.
+        seed (int): RNG seed for random tie-breaking.
+        return_rank_events (bool): If True, also return the rank and batch
+            trajectory index for every valid sample.  These compact events let
+            callers accumulate trajectory histograms without constructing a
+            ``[B, D, N+1]`` tensor on every running-metric step.
 
     Returns:
         dict with keys:
-            - counts: Tensor [N+1] (CPU, int64)
-            - probabilities: Tensor [N+1] (CPU, float32)
-            - total_samples: int
+            - counts: Tensor [N+1] (CPU, float32), averaged over state dimensions
+            - probabilities: Tensor [N+1] (CPU, float32), averaged over state dimensions
+            - counts_by_dim: Tensor [D, N+1] (CPU, int64)
+            - probabilities_by_dim: Tensor [D, N+1] (CPU, float32)
+            - sample_counts_by_dim: Tensor [D] (CPU, int64)
+            - total_samples: int, samples per state dimension (not multiplied by D)
             - num_bins: int
-            - num_projections: int
-            - freq_var: float, mean normalized per-projection rank-frequency variance
-            - counts_by_projection: Tensor [P, N+1] (CPU, int64)
-            - projection_sample_counts: Tensor [P] (CPU, int64)
-            - freq_var_by_projection: Tensor [P] (CPU, float32)
+            - num_state_dims: int
+            - freq_var: float, mean RHVar across state dimensions
+            - freq_var_by_dim: Tensor [D] (CPU, float32)
+            - ranks: optional Tensor [K, D] (CPU, int64)
+            - trajectory_indices: optional Tensor [K] (CPU, int64)
     """
     if ens_states.ndim != 4 or true_states.ndim != 3:
         raise ValueError(
@@ -488,46 +490,16 @@ def compute_ensemble_rank_histogram(
             f"Shape mismatch: ens_states is {(T, B, N, D)} but true_states is {tuple(true_states.shape)}"
         )
 
-    if projection_directions is None:
-        projection_directions = sample_projection_directions(
-            state_dim=D,
-            num_projections=num_projections,
-            device=ens_states.device,
-            dtype=ens_states.dtype,
-            seed=seed,
-        )
-    else:
-        if projection_directions.ndim != 2 or projection_directions.shape[1] != D:
-            raise ValueError(
-                f"projection_directions must have shape [P, {D}], got {tuple(projection_directions.shape)}"
-            )
-        projection_directions = projection_directions.to(device=ens_states.device, dtype=ens_states.dtype)
-        projection_directions = projection_directions / torch.clamp(
-            torch.norm(projection_directions, dim=1, keepdim=True),
-            min=1e-12,
-        )
-
-    P = int(projection_directions.shape[0])
-
-    # Keep only finite samples before projection.
+    # Keep complete finite state samples so every dimension has the same sample count.
     finite_mask = torch.isfinite(true_states).all(dim=-1) & torch.isfinite(ens_states).all(dim=(2, 3))  # [T, B]
     if not finite_mask.any():
-        empty_counts = torch.zeros(N + 1, dtype=torch.int64)
-        empty_probs = torch.full((N + 1,), float("nan"), dtype=torch.float32)
-        empty_counts_by_projection = torch.zeros((P, N + 1), dtype=torch.int64)
-        empty_projection_sample_counts = torch.zeros(P, dtype=torch.int64)
-        empty_freq_var_by_projection = torch.full((P,), float("nan"), dtype=torch.float32)
-        return {
-            "counts": empty_counts,
-            "probabilities": empty_probs,
-            "total_samples": 0,
-            "num_bins": int(N + 1),
-            "num_projections": P,
-            "freq_var": float("nan"),
-            "counts_by_projection": empty_counts_by_projection,
-            "projection_sample_counts": empty_projection_sample_counts,
-            "freq_var_by_projection": empty_freq_var_by_projection,
-        }
+        empty_counts_by_dim = torch.zeros((D, N + 1), dtype=torch.int64)
+        empty_samples_by_dim = torch.zeros(D, dtype=torch.int64)
+        stats = summarize_rank_histogram_counts_by_dim(empty_counts_by_dim, empty_samples_by_dim)
+        if return_rank_events:
+            stats["ranks"] = torch.empty((0, D), dtype=torch.int64)
+            stats["trajectory_indices"] = torch.empty(0, dtype=torch.int64)
+        return stats
 
     ens_valid = ens_states[finite_mask]    # [K, N, D]
     true_valid = true_states[finite_mask]  # [K, D]
@@ -538,213 +510,76 @@ def compute_ensemble_rank_histogram(
         tie_gen = torch.Generator(device="cpu")
         tie_gen.manual_seed(int(seed))
 
-    counts = torch.zeros(N + 1, device=ens_states.device, dtype=torch.int64)
-    counts_by_projection = torch.zeros(P, N + 1, device=ens_states.device, dtype=torch.int64)
+    true_col = true_valid.unsqueeze(1)                    # [K, 1, D]
+    rank_low = torch.sum(ens_valid < true_col, dim=1)     # [K, D]
+    rank_high = torch.sum(ens_valid <= true_col, dim=1)   # [K, D]
 
-    for p in range(P):
-        direction = projection_directions[p]                  # [D]
-        ens_1d = torch.matmul(ens_valid, direction)          # [K, N]
-        true_1d = torch.matmul(true_valid, direction)        # [K]
-        true_col = true_1d.unsqueeze(1)                      # [K, 1]
-
-        rank_low = torch.sum(ens_1d < true_col, dim=1)       # [K]
-        rank_high = torch.sum(ens_1d <= true_col, dim=1)     # [K]
-
-        if tie_break == "random":
-            span = (rank_high - rank_low).to(torch.float32)  # [K], includes 0 when no tie
-            rand_cpu = torch.rand((K,), generator=tie_gen, device="cpu", dtype=torch.float32)
-            offset = torch.floor(rand_cpu * (span.cpu() + 1.0)).to(torch.long).to(rank_low.device)
-            ranks = rank_low + offset
-        else:
-            ranks = torch.div(rank_low + rank_high, 2, rounding_mode="floor")
-
-        counts_p = torch.bincount(ranks, minlength=N + 1)
-        counts_by_projection[p] = counts_p
-        counts += counts_p
-
-    total_samples = int(counts.sum().item())
-    probs = counts.to(torch.float32) / max(total_samples, 1)
-    projection_sample_counts = torch.full((P,), K, device=ens_states.device, dtype=torch.int64)
-    freq_var_by_projection = compute_normalized_rank_freq_var_by_projection(
-        counts_by_projection=counts_by_projection,
-        projection_sample_counts=projection_sample_counts,
-        ensemble_size=N,
-    )
-    finite_freq_var = freq_var_by_projection[torch.isfinite(freq_var_by_projection)]
-    if finite_freq_var.numel() == 0:
-        freq_var = float("nan")
+    if tie_break == "random":
+        span = (rank_high - rank_low).to(torch.float32)   # [K, D], includes 0 when no tie
+        rand_cpu = torch.rand((K, D), generator=tie_gen, device="cpu", dtype=torch.float32)
+        offset = torch.floor(rand_cpu * (span.cpu() + 1.0)).to(torch.long).to(rank_low.device)
+        ranks = rank_low + offset
     else:
-        freq_var = float(torch.mean(finite_freq_var).item())
+        ranks = torch.div(rank_low + rank_high, 2, rounding_mode="floor")
 
-    return {
-        "counts": counts.detach().cpu(),
-        "probabilities": probs.detach().cpu(),
-        "total_samples": total_samples,
-        "num_bins": int(N + 1),
-        "num_projections": P,
-        "freq_var": freq_var,
-        "counts_by_projection": counts_by_projection.detach().cpu(),
-        "projection_sample_counts": projection_sample_counts.detach().cpu(),
-        "freq_var_by_projection": freq_var_by_projection.detach().cpu(),
-    }
+    counts_by_dim = torch.zeros((D, N + 1), device=ens_states.device, dtype=torch.int64)
+    for d in range(D):
+        counts_by_dim[d] = torch.bincount(ranks[:, d], minlength=N + 1)
+
+    sample_counts_by_dim = torch.full((D,), K, device=ens_states.device, dtype=torch.int64)
+    stats = summarize_rank_histogram_counts_by_dim(counts_by_dim, sample_counts_by_dim)
+    if return_rank_events:
+        stats["ranks"] = ranks.detach().cpu().to(torch.int64)
+        stats["trajectory_indices"] = torch.nonzero(
+            finite_mask,
+            as_tuple=False,
+        )[:, 1].detach().cpu().to(torch.int64)
+    return stats
 
 
-def compute_normalized_rank_freq_var_by_projection(
-    counts_by_projection,
-    projection_sample_counts,
-    ensemble_size,
-):
+def compute_loss(ens_tensor, batch_v, loss_type, ignore_first=0, end_ind=None,
+                 valid_B_mask=None, norm_p=1, return_sum=False, *, dataset=None):
+    """Paper training objectives for trajectory tensors ``[T,B,N,D]``.
+
+    This adapter retains the training scripts' time-window and validity-mask
+    handling. For a single analysis batch, use :func:`scoring_loss` instead.
+    Supported objectives are ``es``, ``es_unbiased``, ``l2``, and ``nl2``.
     """
-    Compute per-projection normalized rank-histogram frequency variance.
+    _validate_loss_name(loss_type)
+    energy_geometry = "circle" if str(dataset or "").lower() == "doubling1d" else None
+    _, B, _ = batch_v.shape
 
-    For each projection p with N_s valid samples and ensemble size N:
-        Var(counts_p / N_s) * N_s * (N + 1)^2 / N
-    """
-    if counts_by_projection.ndim != 2:
-        raise ValueError(
-            f"counts_by_projection must have shape [P, N+1], got {tuple(counts_by_projection.shape)}"
-        )
-    if projection_sample_counts.ndim != 1 or projection_sample_counts.shape[0] != counts_by_projection.shape[0]:
-        raise ValueError(
-            "projection_sample_counts must have shape [P] matching counts_by_projection"
-        )
-
-    N = int(ensemble_size)
-    if N <= 0:
-        return torch.full(
-            (counts_by_projection.shape[0],),
-            float("nan"),
-            device=counts_by_projection.device,
-            dtype=torch.float32,
-        )
-
-    counts = counts_by_projection.to(torch.float64)
-    samples = projection_sample_counts.to(device=counts.device, dtype=torch.float64)
-    valid = samples > 0
-    out = torch.full((counts.shape[0],), float("nan"), device=counts.device, dtype=torch.float64)
-    if valid.any():
-        probs = counts[valid] / samples[valid].unsqueeze(1)
-        raw_var = torch.var(probs, dim=1, unbiased=False)
-        out[valid] = raw_var * samples[valid] * float((N + 1) ** 2) / float(N)
-    return out.to(torch.float32)
-
-def compute_loss(ens_tensor, batch_v, loss_type, ignore_first=0, end_ind=None, 
-                 valid_B_mask=None, norm_p=1, return_sum=False, 
-                 normalize_val=None, additional_inputs=None):
-    """
-    Computes retained public losses and lightweight diagnostic objectives.
-
-    Inputs:
-        ens_tensor: [T, B, N, D]
-        batch_v: [T, B, D]
-        loss_type: 'l2', 'rmse', 'rmv', 'ser', 'spread_error_ratio',
-                   'ser_minus_1', 'spread_error_ratio_minus_1',
-                   'rank_uniform_l1', 'rank_uniform_l2', 'rank_chi2',
-                   'es', 'nl2', 'nes', 'tnes'
-    """
-    _, B, D = batch_v.shape
-    
-    if normalize_val is not None:
-        batch_v = batch_v / normalize_val.unsqueeze(0)
-        ens_tensor = ens_tensor / normalize_val.unsqueeze(1).unsqueeze(0)
-    
     full_time_steps = batch_v.size(0)
     if end_ind is None:
-        end_ind = full_time_steps - 1 
+        end_ind = full_time_steps - 1
     end_ind = min(end_ind, full_time_steps - 1)
 
     if ignore_first > end_ind:
-        return torch.tensor(0.0, device=batch_v.device, requires_grad=True)
+        return ens_tensor[:0].sum()
 
     if valid_B_mask is None:
         valid_B_mask = torch.ones(full_time_steps, B, dtype=torch.bool, device=batch_v.device)
     elif valid_B_mask.ndim == 1:
         valid_B_mask = valid_B_mask.unsqueeze(0).expand(full_time_steps, -1)
 
-    valid_B_mask_sliced = valid_B_mask[ignore_first:end_ind + 1, :]
-    ens_states_timed = ens_tensor[ignore_first:end_ind + 1, :, :, :] 
-    true_states_timed = batch_v[ignore_first:end_ind + 1, :, :]   
-    
-    if not valid_B_mask_sliced.any():
-        return torch.tensor(0.0, device=batch_v.device, requires_grad=True)
+    valid = valid_B_mask[ignore_first:end_ind + 1]
+    if not valid.any():
+        return ens_tensor[:0].sum()
+    # Remove invalid trajectories before computing distances so their NaNs
+    # cannot enter a valid sample's backward pass.
+    ensemble = ens_tensor[ignore_first:end_ind + 1][valid].unsqueeze(0)
+    target = batch_v[ignore_first:end_ind + 1][valid].unsqueeze(0)
 
-    loss_values_per_element = None 
-
-    if loss_type == "l2":
-        ens_mean_timed = torch.mean(ens_states_timed, dim=2)
-        loss_values_per_element = torch.sum((ens_mean_timed - true_states_timed) ** 2, dim=2)
-    
-    elif loss_type == 'nl2':
-        ens_mean_timed = torch.mean(ens_states_timed, dim=2)
-        error_norm_2 = torch.sum((ens_mean_timed - true_states_timed) ** 2, dim=2)
-        true_norm_2 = torch.sum(true_states_timed ** 2, dim=2)
-        loss_values_per_element = error_norm_2 / (true_norm_2 + 1e-8)
-
-    elif loss_type == 'nes' or loss_type == 'tnes':
-        es_vals = compute_es(ens_states_timed, true_states_timed, norm_p=norm_p)
-        true_norm_vals = torch.norm(true_states_timed, p=2, dim=2) ** norm_p
-        if loss_type == 'nes':
-            loss_values_per_element = es_vals / (true_norm_vals + 1e-8)
-        else: # tnes
-            sum_es_per_batch = torch.zeros(B, device=batch_v.device, dtype=ens_tensor.dtype)
-            sum_norm_per_batch = torch.zeros(B, device=batch_v.device, dtype=ens_tensor.dtype)
-            for b_idx in range(B):
-                valid_time_for_b = valid_B_mask_sliced[:, b_idx]
-                if valid_time_for_b.any():
-                    sum_es_per_batch[b_idx] = torch.sum(es_vals[valid_time_for_b, b_idx])
-                    sum_norm_per_batch[b_idx] = torch.sum(true_norm_vals[valid_time_for_b, b_idx])
-            
-            final_batch_mask = valid_B_mask_sliced.any(dim=0)
-            if not final_batch_mask.any(): return torch.tensor(0.0, device=batch_v.device, requires_grad=True)
-            
-            ratios = sum_es_per_batch[final_batch_mask] / (sum_norm_per_batch[final_batch_mask] + 1e-8)
-            if return_sum: return torch.sum(ratios)
-            return torch.mean(ratios)
-
-    elif loss_type == 'rmse':
-        ens_mean_timed = torch.mean(ens_states_timed, dim=2)
-        loss_values_per_element = torch.sqrt(torch.sum((ens_mean_timed - true_states_timed) ** 2, dim=2) + 1e-8)
-
-    elif loss_type == 'rmv':
-        loss_values_per_element = compute_root_mean_variance(ens_states_timed)
-
-    elif loss_type in ['ser', 'spread_error_ratio']:
-        loss_values_per_element = compute_spread_error_ratio(ens_states_timed, true_states_timed)
-
-    elif loss_type in ['ser_minus_1', 'spread_error_ratio_minus_1']:
-        loss_values_per_element = compute_spread_error_ratio_minus_1(ens_states_timed, true_states_timed)
-
-    elif loss_type in ['rank_uniform_l1', 'rank_uniform_l2', 'rank_chi2']:
-        rank_cfg = additional_inputs if isinstance(additional_inputs, dict) else {}
-        rank_stats = compute_ensemble_rank_histogram(
-            ens_states=ens_states_timed,
-            true_states=true_states_timed,
-            projection_directions=rank_cfg.get('projection_directions', None),
-            num_projections=int(rank_cfg.get('num_projections', 8)),
-            tie_break=str(rank_cfg.get('tie_break', 'random')).lower(),
-            seed=int(rank_cfg.get('seed', 0)),
-        )
-        if loss_type == 'rank_uniform_l1':
-            rank_metric = rank_stats['uniform_l1']
-        elif loss_type == 'rank_uniform_l2':
-            rank_metric = rank_stats['uniform_l2']
-        else:
-            rank_metric = rank_stats['chi2']
-        return torch.as_tensor(rank_metric, device=batch_v.device, dtype=ens_tensor.dtype)
-    
-    elif loss_type == 'es':
-        loss_values_per_element = compute_es(ens_states_timed, true_states_timed, norm_p=norm_p)
-
+    if loss_type in {"es", "es_unbiased"}:
+        score = compute_es_unbiased if loss_type == "es_unbiased" else compute_es
+        values = score(ensemble, target, norm_p=norm_p, geometry=energy_geometry)
     else:
-        raise NotImplementedError(f"Loss type '{loss_type}' is not implemented")
-    
-    masked_loss_values = loss_values_per_element[valid_B_mask_sliced]
-    if masked_loss_values.numel() == 0:
-        return torch.tensor(0.0, device=batch_v.device, requires_grad=True)
+        values = (ensemble.mean(dim=2) - target).square().sum(dim=-1)
+        if loss_type == "nl2":
+            values = values / (target.square().sum(dim=-1) + 1e-8)
 
-    if return_sum:
-        return torch.sum(masked_loss_values)
-    return torch.mean(masked_loss_values)
+    return values.sum() if return_sum else values.mean()
+
 
 def _sqrt_newton_schulz(A: torch.Tensor, num_iters: int = 10) -> torch.Tensor:
     """
@@ -848,3 +683,428 @@ def wasserstein2_multivariate_gaussian(
 
 if __name__ == "__main__":
     pass
+
+
+def unit_circle_embedding(values):
+    """Embed scalar states modulo one as (cos(2*pi*x), sin(2*pi*x))."""
+    if values.shape[-1] != 1:
+        raise ValueError(f"Circle geometry requires scalar angle states, got {values.shape}.")
+    angles = 2.0 * math.pi * torch.remainder(values, 1.0)
+    return torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1)
+
+def _circle_mean_distance(x, y, weights_y=None):
+    """Exact mean chord distance, with optional probability weights on Y.
+
+    Inputs have shape [..., N] and [..., M]. Sorting Y and accumulating its
+    sine/cosine sums evaluates 2*abs(sin(pi*(x-y))) without an N-by-M matrix.
+    This is the Euclidean distance of unit-circle embeddings, not arc length.
+    Float64 sums avoid cancellation around concentrated posterior clouds.
+    """
+    x = torch.remainder(x.to(torch.float64), 1.0)
+    y = torch.remainder(y.to(torch.float64), 1.0)
+    y, order = torch.sort(y, dim=-1)
+    if weights_y is None:
+        weights = torch.full_like(y, 1.0 / y.shape[-1])
+    else:
+        weights = weights_y.to(device=y.device, dtype=y.dtype).expand_as(y)
+        weights = weights.gather(-1, order)
+    cos_y = torch.cos(math.pi * y) * weights
+    sin_y = torch.sin(math.pi * y) * weights
+    zero = torch.zeros_like(y[..., :1])
+    cos_prefix = torch.cat((zero, cos_y.cumsum(dim=-1)), dim=-1)
+    sin_prefix = torch.cat((zero, sin_y.cumsum(dim=-1)), dim=-1)
+    split = torch.searchsorted(y.contiguous(), x.contiguous(), right=True)
+    cos_signed = 2.0 * cos_prefix.gather(-1, split) - cos_prefix[..., -1:]
+    sin_signed = 2.0 * sin_prefix.gather(-1, split) - sin_prefix[..., -1:]
+    distances = 2.0 * (
+        torch.sin(math.pi * x) * cos_signed - torch.cos(math.pi * x) * sin_signed
+    )
+    return distances.clamp_min(0.0)
+
+def compute_circle_energy_distance(samples_x, samples_y, weights_y=None):
+    """Rooted V-statistic ED under unit-circle chord distance.
+
+    Samples have shape [..., N, 1] and [..., M, 1]. Optional Y weights sum
+    to one and represent, for example, cached angular quantile quadrature.
+    """
+    if samples_x.shape[-1] != 1 or samples_y.shape[-1] != 1:
+        raise ValueError("Circle energy distance requires scalar angle states.")
+    if samples_x.shape[:-2] != samples_y.shape[:-2]:
+        raise ValueError("Circle energy distance requires matching leading dimensions.")
+    if samples_x.shape[-2] == 0 or samples_y.shape[-2] == 0:
+        raise ValueError("Energy distance requires nonempty sample sets.")
+    x, y = samples_x[..., 0], samples_y[..., 0]
+    xy = _circle_mean_distance(x, y, weights_y).mean(dim=-1)
+    xx = _circle_mean_distance(x, x).mean(dim=-1)
+    yy_by_y = _circle_mean_distance(y, y, weights_y)
+    yy = (yy_by_y.mean(dim=-1) if weights_y is None else
+          (yy_by_y * weights_y.to(device=y.device, dtype=torch.float64)).sum(dim=-1))
+    result = (2.0 * xy - xx - yy).clamp_min(0.0).sqrt()
+    dtype = (torch.float64 if samples_x.dtype == samples_y.dtype == torch.float64
+             else torch.float32)
+    return result.to(dtype)
+
+def compute_circle_energy_score(ens_states, true_states, unbiased=False, norm_p=1):
+    """ES using chord distances, including the U-statistic spread correction."""
+    if norm_p != 1:
+        score = compute_es_unbiased if unbiased else compute_es
+        return score(unit_circle_embedding(ens_states), unit_circle_embedding(true_states), norm_p)
+    n = ens_states.shape[-2]
+    if n == 0 or (unbiased and n < 2):
+        raise ValueError("Unbiased ES needs at least two particles; biased ES needs one.")
+    x = ens_states[..., 0].to(torch.float64)
+    y = true_states[..., 0].to(torch.float64).unsqueeze(-1)
+    obs = (2.0 * torch.sin(math.pi * (x - y)).abs()).mean(dim=-1)
+    spread = _circle_mean_distance(x, x).mean(dim=-1)
+    if unbiased:
+        spread = spread * (n / (n - 1))
+    return (obs - 0.5 * spread).to(ens_states.dtype)
+
+def compute_variogram_score(ens_states, true_states, p=1.0, pair_chunk_size=4096):
+    """Compute the normalized empirical Variogram Score with uniform weights.
+
+    For every time/batch element, this returns
+
+        mean_{i < j} (|y_i-y_j|^p - mean_n |x_i^n-x_j^n|^p)^2.
+
+    Args:
+        ens_states (torch.Tensor): Ensemble states with shape [T, B, N, D].
+        true_states (torch.Tensor): Target states with shape [T, B, D].
+        p (float): Positive variogram order. Defaults to 1.
+        pair_chunk_size (int): Maximum number of dimension pairs materialized
+            at once. This limits memory use for high-dimensional states.
+
+    Returns:
+        torch.Tensor: Variogram scores with shape [T, B]. For D < 2 the
+        empty-pair score is defined as zero.
+    """
+    if ens_states.ndim != 4 or true_states.ndim != 3:
+        raise ValueError(
+            "Expected ens_states [T,B,N,D] and true_states [T,B,D], got "
+            f"{tuple(ens_states.shape)} and {tuple(true_states.shape)}."
+        )
+    if ens_states.shape[:2] != true_states.shape[:2] or ens_states.shape[-1] != true_states.shape[-1]:
+        raise ValueError(
+            "Ensemble and target time, batch, and state dimensions must match, got "
+            f"{tuple(ens_states.shape)} and {tuple(true_states.shape)}."
+        )
+    if ens_states.shape[2] == 0:
+        raise ValueError("Variogram Score requires at least one ensemble member.")
+    if not math.isfinite(float(p)) or float(p) <= 0:
+        raise ValueError(f"Variogram order p must be finite and > 0, got {p}.")
+    if int(pair_chunk_size) <= 0:
+        raise ValueError(f"pair_chunk_size must be positive, got {pair_chunk_size}.")
+
+    T, B, _, D = ens_states.shape
+    if D < 2:
+        # A scalar state has no cross-component differences to diagnose.
+        return ens_states.sum(dim=(2, 3)) * 0.0
+
+    pair_indices = torch.triu_indices(D, D, offset=1, device=ens_states.device)
+    num_pairs = pair_indices.shape[1]
+    score_sum = torch.zeros((T, B), device=ens_states.device, dtype=ens_states.dtype)
+
+    for start in range(0, num_pairs, int(pair_chunk_size)):
+        pair_chunk = pair_indices[:, start:start + int(pair_chunk_size)]
+        i_idx, j_idx = pair_chunk[0], pair_chunk[1]
+
+        target_variogram = torch.abs(true_states[..., i_idx] - true_states[..., j_idx]).pow(p)
+        ensemble_variogram = torch.abs(
+            ens_states[..., i_idx] - ens_states[..., j_idx]
+        ).pow(p).mean(dim=2)
+        score_sum = score_sum + torch.sum((target_variogram - ensemble_variogram) ** 2, dim=-1)
+
+    # 1 / C(D, 2) is exactly the requested normalization 2 / (D * (D - 1)).
+    return score_sum / num_pairs
+
+def compute_vs(ens_states, true_states, p=1.0, pair_chunk_size=4096):
+    """Short alias for :func:`compute_variogram_score`."""
+    return compute_variogram_score(
+        ens_states=ens_states,
+        true_states=true_states,
+        p=p,
+        pair_chunk_size=pair_chunk_size,
+    )
+
+def compute_es_unbiased(ens_states, true_states, norm_p=1, geometry=None):
+    """
+    Computes the Energy Score (ES) with an unbiased U-statistic estimate of
+    the ensemble spread term.
+
+    ES(F, y) = (1/N) * sum_i ||X_i - y||^norm_p
+               - (1/(2*N*(N-1))) * sum_{i != j} ||X_i - X_j||^norm_p
+
+    Equivalently, because pairwise distances are symmetric, the second term
+    is (1/(N*(N-1))) * sum_{i < j} ||X_i - X_j||^norm_p.
+
+    Args:
+        ens_states (torch.Tensor): Ensemble predictions. Shape: [T, B, N, D].
+        true_states (torch.Tensor): Ground truth. Shape: [T, B, D].
+        norm_p (int, float): The power to which the L2 norm of distances is
+            raised. Defaults to 1.
+
+    Returns:
+        torch.Tensor: Unbiased Energy Score estimate. Shape: [T, B].
+    """
+    if geometry == "circle":
+        return compute_circle_energy_score(ens_states, true_states, unbiased=True, norm_p=norm_p)
+    T, B, N, D = ens_states.shape
+
+    if N < 2:
+        raise ValueError("Unbiased Energy Score requires at least two ensemble members.")
+
+    true_expanded = true_states.unsqueeze(2)  # [T, B, 1, D]
+    dist_to_true = torch.norm(ens_states - true_expanded, p=2, dim=-1)
+    if norm_p != 1:
+        dist_to_true = torch.pow(dist_to_true, norm_p)
+    term_obs = torch.mean(dist_to_true, dim=2)
+
+    sum_pairwise_dist = torch.zeros(T, B, device=ens_states.device, dtype=ens_states.dtype)
+    for i in range(N):
+        for j in range(i + 1, N):
+            dist_pair = torch.norm(
+                ens_states[:, :, i, :] - ens_states[:, :, j, :],
+                p=2,
+                dim=-1,
+            )
+            if norm_p != 1:
+                dist_pair = torch.pow(dist_pair, norm_p)
+            sum_pairwise_dist += dist_pair
+
+    return term_obs - sum_pairwise_dist / (N * (N - 1))
+
+def compute_biased_energy_distance(
+    samples_x,
+    samples_y,
+    pair_chunk_size=256,
+):
+    """Compute the rooted biased empirical energy distance between sample sets.
+
+    For batched samples ``X`` and ``Y``, first compute
+
+        D = 1/(N*M)   * sum_ij ||X_i - Y_j||_2
+            - 1/(2N²) * sum_ij ||X_i - X_j||_2
+            - 1/(2M²) * sum_ij ||Y_i - Y_j||_2,
+
+    then return ``sqrt(2*D)``.  Thus the result follows the convention
+
+        ED(X,Y) = sqrt(2 E||X-Y|| - E||X-X'|| - E||Y-Y'||).
+
+    The diagonal zero distances are retained, so both within-sample terms use
+    the requested biased V-statistic normalization.  This convention is the
+    distribution-vs-distribution analogue of the energy score used in this
+    project. Pairwise distances are accumulated in row chunks to bound peak
+    memory without changing the normalization.
+
+    Args:
+        samples_x (torch.Tensor): Samples with shape ``[B, N, D]``.
+        samples_y (torch.Tensor): Samples with shape ``[B, M, D]``.
+        pair_chunk_size (int): Maximum number of rows passed to ``cdist`` at
+            once.  Must be positive.
+
+    Returns:
+        torch.Tensor: One rooted energy-distance value per batch item, shape ``[B]``.
+    """
+    if samples_x.ndim != 3 or samples_y.ndim != 3:
+        raise ValueError(
+            "Expected samples_x [B,N,D] and samples_y [B,M,D], got "
+            f"{tuple(samples_x.shape)} and {tuple(samples_y.shape)}."
+        )
+    if samples_x.shape[0] != samples_y.shape[0] or samples_x.shape[2] != samples_y.shape[2]:
+        raise ValueError(
+            "Sample batch and state dimensions must match, got "
+            f"{tuple(samples_x.shape)} and {tuple(samples_y.shape)}."
+        )
+    if samples_x.shape[1] <= 0 or samples_y.shape[1] <= 0:
+        raise ValueError("Energy distance requires at least one sample in each set.")
+    if int(pair_chunk_size) <= 0:
+        raise ValueError(f"pair_chunk_size must be positive, got {pair_chunk_size}.")
+    if samples_x.device != samples_y.device:
+        raise ValueError(
+            f"Sample tensors must be on the same device, got {samples_x.device} and {samples_y.device}."
+        )
+
+    # cdist is not implemented for every low-precision CPU dtype.  Metrics are
+    # accumulated in fp32 unless both inputs explicitly request fp64.
+    work_dtype = (
+        torch.float64
+        if samples_x.dtype == torch.float64 and samples_y.dtype == torch.float64
+        else torch.float32
+    )
+    x = samples_x.to(dtype=work_dtype)
+    y = samples_y.to(dtype=work_dtype)
+
+    def _pairwise_sum(left, right):
+        total = torch.zeros(left.shape[0], device=left.device, dtype=work_dtype)
+        # Also cap the approximate cdist output at 16M elements so unusually
+        # large test batches do not defeat the row-chunk memory bound.
+        memory_limited_rows = max(
+            1,
+            16_000_000 // max(1, int(left.shape[0]) * int(right.shape[1])),
+        )
+        chunk_rows = min(int(pair_chunk_size), memory_limited_rows)
+        for start in range(0, left.shape[1], chunk_rows):
+            distances = torch.cdist(left[:, start:start + chunk_rows], right, p=2)
+            total = total + distances.sum(dim=(1, 2))
+        return total
+
+    n = int(x.shape[1])
+    m = int(y.shape[1])
+    cross_term = _pairwise_sum(x, y) / float(n * m)
+    x_self_term = _pairwise_sum(x, x) / float(2 * n * n)
+    y_self_term = _pairwise_sum(y, y) / float(2 * m * m)
+    # This V-statistic is non-negative for Euclidean distance. Clamp tiny
+    # negative roundoff before restoring the conventional rooted ED scale.
+    energy_divergence = torch.clamp(cross_term - x_self_term - y_self_term, min=0.0)
+    return torch.sqrt(2.0 * energy_divergence)
+
+def summarize_rank_histogram_counts_by_dim(counts_by_dim, sample_counts_by_dim=None):
+    """
+    Summarize component-wise rank histograms without reweighting state dimensions.
+
+    Args:
+        counts_by_dim (torch.Tensor): Rank counts with shape [D, N+1].
+        sample_counts_by_dim (torch.Tensor or None): Number of valid samples for
+            each state dimension. If None, inferred from counts_by_dim.sum(dim=1).
+
+    Returns:
+        dict: Averaged histogram and RHVar statistics. ``total_samples`` is the
+        number of samples per state dimension, not multiplied by D.
+    """
+    if counts_by_dim.ndim == 1:
+        counts_by_dim = counts_by_dim.unsqueeze(0)
+    if counts_by_dim.ndim != 2:
+        raise ValueError(f"counts_by_dim must have shape [D, N+1], got {tuple(counts_by_dim.shape)}")
+
+    counts_float = counts_by_dim.to(torch.float64)
+    D, num_bins = counts_float.shape
+    if sample_counts_by_dim is None:
+        sample_counts_by_dim = counts_float.sum(dim=1)
+    else:
+        sample_counts_by_dim = sample_counts_by_dim.to(device=counts_float.device, dtype=torch.float64).reshape(D)
+
+    valid_dim_mask = sample_counts_by_dim > 0
+    probs_by_dim = torch.full_like(counts_float, float("nan"))
+    if valid_dim_mask.any():
+        probs_by_dim[valid_dim_mask] = (
+            counts_float[valid_dim_mask] / sample_counts_by_dim[valid_dim_mask].unsqueeze(1)
+        )
+        mean_counts = counts_float[valid_dim_mask].mean(dim=0)
+        mean_probs = probs_by_dim[valid_dim_mask].mean(dim=0)
+        freq_var_by_dim = torch.var(probs_by_dim[valid_dim_mask], dim=1, unbiased=False)
+        freq_var = torch.mean(freq_var_by_dim)
+
+        valid_sample_counts = sample_counts_by_dim[valid_dim_mask]
+        if torch.all(valid_sample_counts == valid_sample_counts[0]):
+            total_samples = int(valid_sample_counts[0].item())
+        else:
+            total_samples = int(torch.round(torch.mean(valid_sample_counts)).item())
+    else:
+        mean_counts = torch.zeros(num_bins, device=counts_float.device, dtype=torch.float64)
+        mean_probs = torch.full((num_bins,), float("nan"), device=counts_float.device, dtype=torch.float64)
+        freq_var_by_dim = torch.full((D,), float("nan"), device=counts_float.device, dtype=torch.float64)
+        freq_var = torch.tensor(float("nan"), device=counts_float.device, dtype=torch.float64)
+        total_samples = 0
+
+    return {
+        "counts": mean_counts.detach().cpu().to(torch.float32),
+        "probabilities": mean_probs.detach().cpu().to(torch.float32),
+        "counts_by_dim": counts_by_dim.detach().cpu(),
+        "probabilities_by_dim": probs_by_dim.detach().cpu().to(torch.float32),
+        "sample_counts_by_dim": sample_counts_by_dim.detach().cpu().to(torch.int64),
+        "total_samples": total_samples,
+        "num_bins": int(num_bins),
+        "num_state_dims": int(D),
+        "freq_var": float(freq_var.item()),
+        "freq_var_by_dim": freq_var_by_dim.detach().cpu().to(torch.float32),
+    }
+
+def summarize_rank_histogram_counts_by_trajectory(
+    counts_by_traj_dim,
+    sample_counts_by_traj_dim=None,
+):
+    """Summarize rank histograms independently for every batch trajectory.
+
+    The per-trajectory RHVar is computed by first taking the population
+    variance of the normalized rank frequencies for each state dimension and
+    then averaging those variances across valid state dimensions.  This is the
+    trajectory-level analogue of :func:`summarize_rank_histogram_counts_by_dim`.
+
+    Args:
+        counts_by_traj_dim (torch.Tensor): Rank counts with shape
+            ``[B, D, N+1]``.
+        sample_counts_by_traj_dim (torch.Tensor or None): Valid sample counts
+            with shape ``[B, D]``.  If omitted, they are inferred by summing
+            the histogram bins.
+
+    Returns:
+        dict: CPU tensors containing ``freq_var_by_traj`` (raw RHVar),
+        ``total_samples_by_traj`` (samples per state dimension),
+        ``freq_var_times_samples_by_traj``, and ``valid_traj_mask``.
+    """
+    if counts_by_traj_dim.ndim != 3:
+        raise ValueError(
+            "counts_by_traj_dim must have shape [B, D, N+1], got "
+            f"{tuple(counts_by_traj_dim.shape)}"
+        )
+
+    counts_float = counts_by_traj_dim.to(torch.float64)
+    B, D, _ = counts_float.shape
+    if sample_counts_by_traj_dim is None:
+        sample_counts = counts_float.sum(dim=-1)
+    else:
+        if sample_counts_by_traj_dim.numel() != B * D:
+            raise ValueError(
+                "sample_counts_by_traj_dim must have shape [B, D], got "
+                f"{tuple(sample_counts_by_traj_dim.shape)} for B={B}, D={D}"
+            )
+        sample_counts = sample_counts_by_traj_dim.to(
+            device=counts_float.device,
+            dtype=torch.float64,
+        ).reshape(B, D)
+
+    valid_dim_mask = sample_counts > 0
+    probabilities = torch.full_like(counts_float, float("nan"))
+    if valid_dim_mask.any():
+        probabilities[valid_dim_mask] = (
+            counts_float[valid_dim_mask] / sample_counts[valid_dim_mask].unsqueeze(-1)
+        )
+
+    freq_var_by_traj_dim = torch.var(probabilities, dim=-1, unbiased=False)
+    valid_dim_count_by_traj = valid_dim_mask.sum(dim=1)
+    valid_traj_mask = valid_dim_count_by_traj > 0
+
+    freq_var_by_traj = torch.full((B,), float("nan"), device=counts_float.device, dtype=torch.float64)
+    total_samples_by_traj = torch.zeros((B,), device=counts_float.device, dtype=torch.int64)
+    if valid_traj_mask.any():
+        valid_variances = torch.where(
+            valid_dim_mask,
+            freq_var_by_traj_dim,
+            torch.zeros_like(freq_var_by_traj_dim),
+        )
+        freq_var_by_traj[valid_traj_mask] = (
+            valid_variances[valid_traj_mask].sum(dim=1)
+            / valid_dim_count_by_traj[valid_traj_mask].to(torch.float64)
+        )
+
+        valid_sample_sum = torch.where(
+            valid_dim_mask,
+            sample_counts,
+            torch.zeros_like(sample_counts),
+        ).sum(dim=1)
+        mean_sample_count = (
+            valid_sample_sum[valid_traj_mask]
+            / valid_dim_count_by_traj[valid_traj_mask].to(torch.float64)
+        )
+        total_samples_by_traj[valid_traj_mask] = torch.round(mean_sample_count).to(torch.int64)
+
+    freq_var_times_samples = (
+        freq_var_by_traj * total_samples_by_traj.to(dtype=torch.float64)
+    )
+    return {
+        "freq_var_by_traj": freq_var_by_traj.detach().cpu().to(torch.float32),
+        "total_samples_by_traj": total_samples_by_traj.detach().cpu(),
+        "freq_var_times_samples_by_traj": freq_var_times_samples.detach().cpu().to(torch.float32),
+        "valid_traj_mask": valid_traj_mask.detach().cpu(),
+        "valid_traj_count": int(valid_traj_mask.sum().item()),
+    }

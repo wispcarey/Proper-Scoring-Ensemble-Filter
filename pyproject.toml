@@ -14,7 +14,7 @@ authors = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["psef*"]
+include = ["psef*", "config*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

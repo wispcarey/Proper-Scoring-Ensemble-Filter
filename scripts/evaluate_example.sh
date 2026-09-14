@@ -13,7 +13,12 @@ ES_P="${ES_P:-1}"
 N="${N:-10}"
 DEVICE="${DEVICE:-cuda}"
 SEED="${SEED:-42}"
-SIGMA_Y="${SIGMA_Y:-1.0}"
+case "$DATASET" in
+  lorenz63) DEFAULT_SIGMA_Y=2.0 ;;
+  doubling1d) DEFAULT_SIGMA_Y=0.2 ;;
+  *) DEFAULT_SIGMA_Y=1.0 ;;
+esac
+SIGMA_Y="${SIGMA_Y:-$DEFAULT_SIGMA_Y}"
 OBS_FN="${OBS_FN:-default}"
 CP_LOAD_PATH="${CP_LOAD_PATH:-no}"
 LOCALIZATION="${LOCALIZATION:-auto}"
